@@ -1,11 +1,35 @@
 use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
+/// Valid disk-image extensions. NOTE: do not add a `"*"` "All files" filter —
+/// on macOS `NSOpenPanel.allowedFileTypes` treats `"*"` as an invalid type and
+/// can grey out every file, making images unselectable.
+const IMAGE_EXTS: &[&str] = &["img", "iso", "raw", "bin", "gz", "xz", "zst"];
+
+fn home_dir() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn file_dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .set_title("Select image")
+        .set_directory(home_dir())
+        .add_filter("Disk Images", IMAGE_EXTS)
+}
+
+fn folder_dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .set_title("Select folder with images")
+        .set_directory(home_dir())
+}
+
 /// Attempts to pick a disk image file (.img, .iso, .raw) using native desktop dialogs.
-/// On KDE: tries `kdialog` first.
-/// On GNOME/GTK: tries `zenity` first.
-/// Fallback: `rfd::FileDialog`.
+/// On KDE: tries `kdialog` first. On GNOME/GTK: tries `zenity` first.
+/// Fallback: `rfd::FileDialog`. Synchronous — used by the TUI.
 pub fn pick_image_file() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -30,15 +54,10 @@ pub fn pick_image_file() -> Option<PathBuf> {
         }
     }
 
-    // Try rfd (works on Windows, macOS, and Linux portals)
-    rfd::FileDialog::new()
-        .set_title("Select image")
-        .add_filter("Disk Images", &["img", "iso", "raw", "bin", "gz", "xz", "zst"])
-        .add_filter("All files", &["*"])
-        .pick_file()
+    file_dialog().pick_file()
 }
 
-/// Attempts to pick a folder using native desktop dialogs.
+/// Attempts to pick a folder using native desktop dialogs. Synchronous — used by the TUI.
 pub fn pick_image_folder() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -63,9 +82,88 @@ pub fn pick_image_folder() -> Option<PathBuf> {
         }
     }
 
-    rfd::FileDialog::new()
-        .set_title("Select folder with images")
-        .pick_folder()
+    folder_dialog().pick_folder()
+}
+
+// --- Non-blocking pickers for the GUI ---
+//
+// The synchronous `rfd` dialog on macOS calls `NSOpenPanel.runModal()` from
+// inside the winit/egui event loop. That blocks the whole UI and, when the app
+// is not the active application, can return `None` immediately (the dialog
+// never appears). The async API instead attaches the panel as a sheet to the
+// app window (`beginSheetModalForWindow`) and does not block the run loop.
+//
+// We run the dialog on a background thread and hand the result back through a
+// channel that the egui `update()` loop polls each frame.
+
+/// Spawn a non-blocking image-file picker. Poll the returned receiver each frame.
+pub fn spawn_pick_file() -> Receiver<Option<PathBuf>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(pick_file_background());
+    });
+    rx
+}
+
+/// Spawn a non-blocking folder picker. Poll the returned receiver each frame.
+pub fn spawn_pick_folder() -> Receiver<Option<PathBuf>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(pick_folder_background());
+    });
+    rx
+}
+
+fn pick_file_background() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let dlg = rfd::AsyncFileDialog::new()
+            .set_title("Select image")
+            .set_directory(home_dir())
+            .add_filter("Disk Images", IMAGE_EXTS);
+        block_on(dlg.pick_file()).map(|h| h.path().to_path_buf())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        pick_image_file()
+    }
+}
+
+fn pick_folder_background() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let dlg = rfd::AsyncFileDialog::new()
+            .set_title("Select folder with images")
+            .set_directory(home_dir());
+        block_on(dlg.pick_folder()).map(|h| h.path().to_path_buf())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        pick_image_folder()
+    }
+}
+
+/// Minimal `block_on` (park/unpark waker) so we don't need a futures executor
+/// dependency. Used only on a background thread to await the async dialog.
+#[cfg(target_os = "macos")]
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    struct ThreadWaker(std::thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(fut);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => std::thread::park(),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

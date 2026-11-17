@@ -171,11 +171,11 @@ To cross-compile for macOS from Linux (Fedora/Ubuntu):
 
 ## 5. Summary Checklist for the Agent
 
-- [ ] Split `cfg(not(windows))` into `cfg(target_os = "linux")` and `cfg(target_os = "macos")`.
-- [ ] Create `src/device/macos.rs` using `/dev/rdisk*` and external drive detection.
-- [ ] Create `src/engine/macos.rs` with `diskutil unmountDisk force` and raw I/O.
-- [ ] Test sector alignment for SplitMix64 1 MB chunks (already aligned to 4096 bytes).
-- [ ] Add GitHub Actions CI workflow with `macos-13` (Intel) matrix build.
-- [ ] Package into `.app` bundle with `Info.plist` and `icon.icns`.
+- [x] Split `cfg(not(windows))` into `cfg(target_os = "linux")` and `cfg(target_os = "macos")`.
+- [x] Create `src/device/macos.rs` using `/dev/rdisk*` and external drive detection.
+- [x] Create `src/engine/macos.rs` with `diskutil unmountDisk force` and raw I/O.
+- [x] Test sector alignment for SplitMix64 1 MB chunks (already aligned to 4096 bytes).
+- [x] Add GitHub Actions CI workflow with `macos-13` (Intel) matrix build.
+- [x] Package into `.app` bundle with `Info.plist` and `icon.icns`.
 
 *Ready for takeoff on macOS!* 🍏

@@ -50,6 +50,29 @@ impl BenchmarkTestSize {
             BenchmarkTestSize::FullDisk => "Весь объём флешки",
         }
     }
+
+    /// Compact label for the combo's selected value (full label stays in the dropdown).
+    pub fn short_en(&self) -> &'static str {
+        match self {
+            BenchmarkTestSize::Size256MB => "256 MB",
+            BenchmarkTestSize::Size512MB => "512 MB",
+            BenchmarkTestSize::Size1GB => "1 GB",
+            BenchmarkTestSize::Size2GB => "2 GB",
+            BenchmarkTestSize::Size4GB => "4 GB",
+            BenchmarkTestSize::FullDisk => "Full Disk",
+        }
+    }
+
+    pub fn short_ru(&self) -> &'static str {
+        match self {
+            BenchmarkTestSize::Size256MB => "256 МБ",
+            BenchmarkTestSize::Size512MB => "512 МБ",
+            BenchmarkTestSize::Size1GB => "1 ГБ",
+            BenchmarkTestSize::Size2GB => "2 ГБ",
+            BenchmarkTestSize::Size4GB => "4 ГБ",
+            BenchmarkTestSize::FullDisk => "Весь диск",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +101,20 @@ impl BenchmarkMode {
             BenchmarkMode::Detailed => "Детальный (Стресс и перегрев)",
         }
     }
+
+    pub fn short_en(&self) -> &'static str {
+        match self {
+            BenchmarkMode::Standard => "Standard",
+            BenchmarkMode::Detailed => "Detailed",
+        }
+    }
+
+    pub fn short_ru(&self) -> &'static str {
+        match self {
+            BenchmarkMode::Standard => "Обычный",
+            BenchmarkMode::Detailed => "Детальный",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +141,20 @@ impl BenchmarkConcurrency {
         match self {
             BenchmarkConcurrency::Sequential => "Последовательно (Безопасно для хабов)",
             BenchmarkConcurrency::Parallel => "Параллельно (Все сразу)",
+        }
+    }
+
+    pub fn short_en(&self) -> &'static str {
+        match self {
+            BenchmarkConcurrency::Sequential => "Sequential",
+            BenchmarkConcurrency::Parallel => "Parallel",
+        }
+    }
+
+    pub fn short_ru(&self) -> &'static str {
+        match self {
+            BenchmarkConcurrency::Sequential => "Последовательно",
+            BenchmarkConcurrency::Parallel => "Параллельно",
         }
     }
 }
@@ -396,15 +447,26 @@ fn generate_test_block(block_idx: u64, buf: &mut [u8]) {
 pub fn start_benchmark_sessions(
     drives: Vec<(u32, u64)>,
     config: BenchmarkConfig,
-) -> (Receiver<BenchmarkEvent>, Arc<AtomicBool>) {
+) -> (
+    Receiver<BenchmarkEvent>,
+    Arc<AtomicBool>,
+    std::collections::HashMap<u32, Arc<AtomicBool>>,
+) {
     let (tx, rx) = channel();
+    // Global flag aborts the whole run (sequential loop / stop-all).
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    // Per-drive flags allow cancelling a single drive without touching the others.
+    let mut drive_flags: std::collections::HashMap<u32, Arc<AtomicBool>> =
+        std::collections::HashMap::new();
+    for &(n, _) in &drives {
+        drive_flags.insert(n, Arc::new(AtomicBool::new(false)));
+    }
 
     match config.concurrency {
         BenchmarkConcurrency::Parallel => {
             for (disk_number, disk_size_bytes) in drives {
                 let tx_clone = tx.clone();
-                let cancel_clone = cancel_flag.clone();
+                let cancel_clone = drive_flags[&disk_number].clone();
                 let cfg_clone = config.clone();
 
                 thread::spawn(move || {
@@ -420,19 +482,25 @@ pub fn start_benchmark_sessions(
         }
         BenchmarkConcurrency::Sequential => {
             let tx_clone = tx.clone();
-            let cancel_clone = cancel_flag.clone();
+            let global_clone = cancel_flag.clone();
+            let flags_clone = drive_flags.clone();
             let cfg_clone = config.clone();
 
             thread::spawn(move || {
                 for (disk_number, disk_size_bytes) in drives {
-                    if cancel_clone.load(Ordering::Relaxed) {
+                    if global_clone.load(Ordering::Relaxed) {
                         break;
+                    }
+                    let cancel_clone = flags_clone[&disk_number].clone();
+                    // Skip a drive the user cancelled individually; keep going.
+                    if cancel_clone.load(Ordering::Relaxed) {
+                        continue;
                     }
                     run_single_benchmark_worker(
                         disk_number,
                         disk_size_bytes,
                         cfg_clone.clone(),
-                        cancel_clone.clone(),
+                        cancel_clone,
                         tx_clone.clone(),
                     );
                     // Короткая пауза 1 секунда между тестами накопителей для охлаждения и освобождения шины
@@ -442,7 +510,7 @@ pub fn start_benchmark_sessions(
         }
     }
 
-    (rx, cancel_flag)
+    (rx, cancel_flag, drive_flags)
 }
 
 fn run_single_benchmark_worker(

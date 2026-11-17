@@ -76,6 +76,8 @@ Pre-compiled standalone binaries are available on [GitHub Releases](https://gith
 | `muf-tui` | Linux (x86_64) | TUI | Terminal console dashboard |
 | `muf-gui.exe` | Windows (x64) | GUI | Windowed standalone binary with embedded icon & UAC manifest |
 | `muf-tui.exe` | Windows (x64) | TUI | Console terminal application |
+| `Mass USB Flasher.app` / `muf-gui` | macOS (x86_64, arm64) | GUI | Standalone application bundle & binary with native Apple dialogs & Metal/OpenGL |
+| `muf-tui` | macOS (x86_64, arm64) | TUI | Console terminal application |
 
 ---
 

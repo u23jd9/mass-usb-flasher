@@ -76,6 +76,8 @@
 | `muf-tui` | Linux (x86_64) | TUI | Терминальное консольное приложение |
 | `muf-gui.exe` | Windows (x64) | GUI | Оконное приложение с иконкой и UAC-манифестом |
 | `muf-tui.exe` | Windows (x64) | TUI | Консольное терминальное приложение |
+| `Mass USB Flasher.app` / `muf-gui` | macOS (x86_64, arm64) | GUI | Нативный бандл приложения и бинарник с поддержкой диалогов Apple и Metal/OpenGL |
+| `muf-tui` | macOS (x86_64, arm64) | TUI | Консольное терминальное приложение |
 
 ---
 

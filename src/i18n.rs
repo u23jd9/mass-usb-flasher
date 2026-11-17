@@ -48,19 +48,55 @@ impl Lang {
             Lang::Ru => &RU,
         }
     }
+
+    /// Detect the initial language from the OS locale. The user can still switch
+    /// manually afterwards (L key / 🌐 button). macOS GUI apps usually don't get
+    /// LANG set, so we read `AppleLocale` via `defaults`; Linux uses LANG/LC_*.
+    pub fn from_system() -> Self {
+        let locale = std::env::var("LC_ALL")
+            .or_else(|_| std::env::var("LC_MESSAGES"))
+            .or_else(|_| std::env::var("LANG"))
+            .ok()
+            .filter(|s| !s.is_empty() && s != "C" && s != "POSIX")
+            .or_else(|| {
+                #[cfg(target_os = "macos")]
+                {
+                    std::process::Command::new("defaults")
+                        .args(["read", "-g", "AppleLocale"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        let code = locale
+            .split(['_', '-', '.'])
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        match code.as_str() {
+            "ru" => Lang::Ru,
+            _ => Lang::En,
+        }
+    }
 }
 
 i18n! {
     // Статусы (верхний заголовок)
     status_idle = "Idle" / "Ожидание",
     status_waiting = "Waiting for devices" / "Ожидание устройств",
-    status_ready = "Ready" / "Готово",
+    status_ready = "Ready" / "Готов",
     status_running = "Running" / "Работа",
     status_finished = "Finished" / "Завершено",
 
     // Статусы слотов
     slot_waiting = "Waiting" / "Ожидание",
-    slot_ready = "Ready" / "Готово",
+    slot_ready = "Ready" / "Готов",
     slot_writing = "Writing" / "Запись",
     slot_verifying = "Verifying" / "Проверка",
     slot_formatting = "Formatting" / "Формат",
@@ -106,6 +142,7 @@ i18n! {
     th_serial = "Serial" / "Серийный",
     th_status = "Status" / "Статус",
     th_progress = "Progress" / "Прогресс",
+    th_actions = "Actions" / "Действия",
 
     // Заголовки блоков
     title_app = "Mass USB Flasher" / "Mass USB Flasher",
@@ -124,6 +161,25 @@ i18n! {
     cat_hint_r = "Rename" / "Переименовать",
     cat_hint_d = "Delete" / "Удалить",
     cat_hint_esc = "Back" / "Назад",
+    cat_col_workname = "Work Name" / "Рабочее имя",
+    cat_col_size = "Size" / "Размер",
+    cat_col_actions = "Actions" / "Действия",
+    gui_sidebar_empty = "No images in library.\nClick 'Add' or drag-and-drop a file here." / "В библиотеке нет образов.\nНажмите «Добавить» или перетащите файл сюда.",
+
+    // Help modal
+    help_subtitle = "Mass USB Flash Drive Imaging Utility" / "Утилита массовой записи USB-накопителей",
+    help_workflow = "Workflow:" / "Порядок работы:",
+    help_step1 = "1. Connect target USB drives (they will appear in the table)." / "1. Подключите целевые USB-накопители (они появятся в таблице).",
+    help_step2 = "2. Select an image file (Open Image or Catalog)." / "2. Выберите файл образа (Выбрать образ или Каталог).",
+    help_step3 = "3. Wait for SHA-256 computation to finish." / "3. Дождитесь вычисления SHA-256.",
+    help_step4 = "4. Adjust target count if needed (+/- buttons)." / "4. При необходимости измените число целей (кнопки +/-).",
+    help_step5 = "5. Click [Start Flashing]." / "5. Нажмите [Запустить запись].",
+    help_step6 = "6. Once write is complete, click [Ready for Next Batch] to flash the next batch!" / "6. После записи нажмите [Готово к новой партии] для следующей партии!",
+    help_features = "Key Features:" / "Ключевые возможности:",
+    help_feat1 = "• Zero-overhead broadcast writer using lock-free bus_writer" / "• Широковещательная запись без накладных расходов (lock-free bus_writer)",
+    help_feat2 = "• Windows raw disk offline bypass (IOCTL_DISK_SET_DISK_ATTRIBUTES)" / "• Обход блокировок диска в Windows (IOCTL_DISK_SET_DISK_ATTRIBUTES)",
+    help_feat3 = "• Taskbar and window progress integration" / "• Индикация прогресса в панели задач и заголовке окна",
+    help_feat4 = "• Multi-language interface (EN / RU)" / "• Многоязычный интерфейс (EN / RU)",
 
     // Модалки
     prompt_work_name = "Work name" / "Рабочее имя",
@@ -154,6 +210,7 @@ i18n! {
     gui_all_done = "🎉 All target flash drives written successfully!" / "🎉 Все целевые флешки успешно записаны!",
     gui_theme_dark = "🌙 Dark" / "🌙 Тёмная",
     gui_theme_light = "☀️ Light" / "☀️ Светлая",
+    gui_theme_catppuccin = "🎨 Catppuccin" / "🎨 Catppuccin",
     gui_file_picker_title = "Browse Files" / "Обзор файлов",
     gui_btn_select_dir = "✔ Select This Folder" / "✔ Выбрать эту папку",
     gui_up_dir = "⬆ Up" / "⬆ Вверх",
@@ -162,20 +219,39 @@ i18n! {
     gui_log_autoscroll = "Auto-scroll" / "Автопрокрутка",
     gui_sidebar_title = "Image Library" / "Библиотека образов",
     gui_sidebar_toggle = "📁 Library" / "📁 Библиотека",
+    gui_sidebar_add = "➕ Add…" / "➕ Добавить…",
+    gui_sidebar_folder = "📂 Folder…" / "📂 Папка…",
+    gui_sidebar_search = "🔍 Search images…" / "🔍 Поиск образов…",
+    gui_sidebar_active = "✔ Active" / "✔ Активен",
+    gui_sidebar_hide = "Hide sidebar" / "Скрыть панель",
     gui_btn_flash_single = "⚡ Flash" / "⚡ Записать",
     gui_menu_flash_single = "⚡ Flash only this drive" / "⚡ Прошить только эту флешку",
     gui_btn_stop_beacon = "⏹ Stop Beacon" / "⏹ Стоп маяк",
     gui_autotarget_btn = "Auto" / "Авто",
     gui_overall_progress = "Overall Progress" / "Общий прогресс",
+    gui_log_btn = "📜 Log" / "📜 Журнал",
+    gui_log_hide = "📜 Hide Log" / "📜 Скрыть журнал",
+    gui_help_btn = "❓ Help" / "❓ Справка",
+    gui_log_close = "✕ Close" / "✕ Закрыть",
+    gui_log_entries_fmt = "({} entries)" / "({} записей)",
+    bench_banner_running = "⚡ FLASH DRIVE BENCHMARK IN PROGRESS… TESTING WRITE & READ STABILITY" / "⚡ ИДЁТ БЕНЧМАРК ФЛЕШЕК… ТЕСТ СТАБИЛЬНОСТИ ЗАПИСИ И ЧТЕНИЯ",
+    flash_banner_done = "🎉 FLASHING COMPLETE! ALL TARGET FLASH DRIVES READY ✔" / "🎉 ЗАПИСЬ ЗАВЕРШЕНА! ВСЕ ЦЕЛЕВЫЕ ФЛЕШКИ ГОТОВЫ ✔",
+    lbl_eta = "ETA:" / "Осталось:",
+    speed_per_drive_fmt = "{:.1} MB/s/drive" / "{:.1} МБ/с на флешку",
+    calculating = "calculating…" / "вычисление…",
+    elapsed_fmt = "Elapsed: {}" / "Время: {}",
 
     // Benchmark Tab
-    tab_flashing = "Flashing" / "Запись образов",
-    tab_benchmark = "Benchmark" / "Бенчмарк флешек",
+    tab_flashing = "Flashing" / "Запись",
+    tab_benchmark = "Benchmark" / "Бенчмарк",
     bench_title = "USB Flash Drive Benchmark & Stability Tester" / "Бенчмарк и проверка стабильности флешек",
     bench_subtitle = "Tests sequential write & read, measures speed stability over time, and wipes partition table before testing" / "Тестирует запись и чтение, измеряет стабильность скорости и затирает таблицу разделов перед стартом",
     bench_btn_run_all = "▶ Run Benchmark" / "▶ Запустить бенчмарк",
     bench_btn_stop = "⏹ Stop Benchmark" / "⏹ Остановить бенчмарк",
+    bench_btn_stop_short = "⏹ Stop" / "⏹ Стоп",
     bench_btn_single = "⚡ Benchmark" / "⚡ Бенчмарк",
+    bench_btn_single_short = "⚡ Test" / "⚡ Тест",
+    bench_single_hover = "Wipes partition table and runs benchmark on this drive" / "Затирает таблицу разделов и запускает бенчмарк этого диска",
     bench_test_size = "Test Size:" / "Объём теста:",
     bench_lbl_mode = "Mode:" / "Режим:",
     bench_mode_standard = "Standard (Continuous)" / "Обычный (Сплошной)",
@@ -185,6 +261,9 @@ i18n! {
     bench_concurrency_par = "Parallel (Simultaneous)" / "Параллельно (Все сразу)",
     bench_wipe_partitions = "Wipe partition table before test (MBR/GPT)" / "Затереть таблицу разделов перед тестом (MBR/GPT)",
     bench_status_idle = "Ready to Benchmark" / "Готово к бенчмарку",
+    bench_badge_idle = "Ready" / "Готов",
+    bench_badge_running = "Benchmarking…" / "Тестирование…",
+    bench_badge_no_devices = "No USB drives" / "Нет флешек",
     bench_status_wiping = "Wiping partition table…" / "Затирание разделов…",
     bench_status_writing = "Writing test…" / "Тест записи…",
     bench_status_flushing = "Flushing buffer…" / "Сброс буфера…",
@@ -200,10 +279,19 @@ i18n! {
     bench_col_integrity = "Integrity" / "Целостность",
     bench_integrity_ok = "✔ 100% OK" / "✔ 100% ОК",
     bench_col_actions = "Actions" / "Действия",
+    bench_col_graph = "Stability Graph" / "График стабильности",
+    bench_connected_fmt = "({} connected, {} testing)" / "({} подключено, {} тестируется)",
     bench_lbl_avg = "Avg:" / "Сред:",
     bench_lbl_min = "Min:" / "Мин:",
     bench_lbl_max = "Max:" / "Макс:",
     bench_lbl_stability = "Stability:" / "Стабильность:",
+    bench_minmax_fmt = "min {:.1} | max {:.1}" / "мин {:.1} | макс {:.1}",
+    bench_minmax_stab_fmt = "min {:.1} | max {:.1} · stab {:.0}%" / "мин {:.1} | макс {:.1} · стаб {:.0}%",
+    bench_errors_fmt = "❌ {} ERRORS" / "❌ {} ОШИБОК",
+    bench_wiped = "MBR/GPT wiped ✔" / "MBR/GPT затёрто ✔",
+    bench_legend_write = "■ Write" / "■ Запись",
+    bench_legend_read = "■ Read" / "■ Чтение",
+    bench_no_data = "No data" / "Нет данных",
     bench_no_devices = "No USB flash drives found to benchmark. Insert USB drives." / "Нет обнаруженных флешек для бенчмарка. Подключите USB-накопители.",
     bench_summary_finished = "🎉 Benchmark completed for all drives!" / "🎉 Бенчмарк всех флешек успешно завершён!",
     bench_summary_running = "⚡ Benchmarking drives in progress…" / "⚡ Выполняется тестирование флешек…",

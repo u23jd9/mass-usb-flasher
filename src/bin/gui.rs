@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 
 use std::time::{Duration, Instant};
+use std::sync::mpsc::Receiver;
+use std::path::PathBuf;
 
 use eframe::egui::{self, Align, Align2, Color32, Layout, RichText, Rounding, Stroke, Vec2};
 
@@ -20,6 +22,7 @@ use mass_usb_flasher::taskbar::Taskbar;
 pub enum GuiTheme {
     Dark,
     Light,
+    Catppuccin,
 }
 
 struct ThemeColors {
@@ -31,9 +34,26 @@ struct ThemeColors {
     text_muted: Color32,
     empty_box_bg: Color32,
     empty_icon_color: Color32,
+    /// Readable accent for the target count / highlights (bright on dark, deep on light).
+    accent_gold: Color32,
+    /// Sparkline plot background + grid, matched to the theme.
+    graph_bg: Color32,
+    graph_grid: Color32,
 }
 
 impl GuiTheme {
+    pub fn is_dark(self) -> bool {
+        !matches!(self, GuiTheme::Light)
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            GuiTheme::Dark => GuiTheme::Light,
+            GuiTheme::Light => GuiTheme::Catppuccin,
+            GuiTheme::Catppuccin => GuiTheme::Dark,
+        }
+    }
+
     pub fn visuals(self) -> egui::Visuals {
         match self {
             GuiTheme::Dark => {
@@ -50,6 +70,24 @@ impl GuiTheme {
                 v.window_fill = Color32::from_rgb(255, 255, 255);
                 v
             }
+            GuiTheme::Catppuccin => {
+                // Catppuccin Mocha
+                let mut v = egui::Visuals::dark();
+                v.window_rounding = Rounding::same(8.0);
+                v.panel_fill = Color32::from_rgb(30, 30, 46); // base
+                v.window_fill = Color32::from_rgb(24, 24, 37); // mantle
+                v.extreme_bg_color = Color32::from_rgb(17, 17, 27); // crust
+                v.widgets.noninteractive.bg_fill = Color32::from_rgb(49, 50, 68); // surface0
+                v.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(49, 50, 68);
+                v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(205, 214, 244)); // text
+                v.widgets.inactive.bg_fill = Color32::from_rgb(49, 50, 68);
+                v.widgets.inactive.weak_bg_fill = Color32::from_rgb(49, 50, 68);
+                v.widgets.hovered.bg_fill = Color32::from_rgb(69, 71, 90); // surface1
+                v.widgets.active.bg_fill = Color32::from_rgb(88, 91, 112); // surface2
+                v.selection.bg_fill = Color32::from_rgb(137, 180, 250); // blue
+                v.hyperlink_color = Color32::from_rgb(137, 180, 250);
+                v
+            }
         }
     }
 
@@ -64,6 +102,9 @@ impl GuiTheme {
                 text_muted: Color32::from_rgb(145, 150, 165),
                 empty_box_bg: Color32::from_rgb(28, 29, 36),
                 empty_icon_color: Color32::from_rgb(120, 120, 140),
+                accent_gold: Color32::from_rgb(255, 215, 0),
+                graph_bg: Color32::from_rgb(24, 25, 31),
+                graph_grid: Color32::from_rgb(52, 56, 68),
             },
             GuiTheme::Light => ThemeColors {
                 top_panel_bg: Color32::from_rgb(238, 241, 248),
@@ -74,6 +115,22 @@ impl GuiTheme {
                 text_muted: Color32::from_rgb(105, 112, 128),
                 empty_box_bg: Color32::from_rgb(240, 242, 248),
                 empty_icon_color: Color32::from_rgb(160, 165, 185),
+                accent_gold: Color32::from_rgb(176, 125, 0),
+                graph_bg: Color32::from_rgb(245, 247, 251),
+                graph_grid: Color32::from_rgb(210, 216, 228),
+            },
+            GuiTheme::Catppuccin => ThemeColors {
+                top_panel_bg: Color32::from_rgb(24, 24, 37), // mantle
+                bottom_panel_bg: Color32::from_rgb(17, 17, 27), // crust
+                card_bg: Color32::from_rgb(49, 50, 68), // surface0
+                card_stroke: Color32::from_rgb(69, 71, 90), // surface1
+                text_primary: Color32::from_rgb(205, 214, 244), // text
+                text_muted: Color32::from_rgb(166, 173, 200), // subtext0
+                empty_box_bg: Color32::from_rgb(24, 24, 37),
+                empty_icon_color: Color32::from_rgb(108, 112, 134), // overlay0
+                accent_gold: Color32::from_rgb(249, 226, 175), // yellow
+                graph_bg: Color32::from_rgb(17, 17, 27), // crust
+                graph_grid: Color32::from_rgb(69, 71, 90), // surface1
             },
         }
     }
@@ -138,6 +195,20 @@ pub enum AppTab {
     Benchmark,
 }
 
+/// What to do with the result of a native file/folder dialog.
+#[derive(Clone, Copy)]
+enum PickKind {
+    /// Select an image file; bool = also add to catalog.
+    File(bool),
+    /// Import a folder of images.
+    Folder,
+}
+
+struct PendingPick {
+    kind: PickKind,
+    rx: Receiver<Option<PathBuf>>,
+}
+
 struct MufGuiApp {
     state: AppState,
     watcher: WatcherHandle,
@@ -155,6 +226,7 @@ struct MufGuiApp {
     sidebar_search: String,
     last_taskbar_update: Instant,
     last_taskbar_pct: i32,
+    pending_pick: Option<PendingPick>,
 }
 
 impl MufGuiApp {
@@ -206,6 +278,43 @@ impl MufGuiApp {
             sidebar_search: String::new(),
             last_taskbar_update: Instant::now(),
             last_taskbar_pct: -1,
+            pending_pick: None,
+        }
+    }
+
+    /// Open a native file/folder dialog without blocking the UI. The result is
+    /// delivered asynchronously and applied in `poll_pending_pick`.
+    fn request_pick(&mut self, kind: PickKind) {
+        if self.pending_pick.is_some() {
+            return;
+        }
+        let rx = match kind {
+            PickKind::File(_) => mass_usb_flasher::picker::spawn_pick_file(),
+            PickKind::Folder => mass_usb_flasher::picker::spawn_pick_folder(),
+        };
+        self.pending_pick = Some(PendingPick { kind, rx });
+    }
+
+    fn poll_pending_pick(&mut self) {
+        let Some(pending) = &self.pending_pick else {
+            return;
+        };
+        let Ok(result) = pending.rx.try_recv() else {
+            return;
+        };
+        let kind = pending.kind;
+        self.pending_pick = None;
+        match kind {
+            PickKind::File(add_to_catalog) => {
+                if let Some(path) = result {
+                    self.state.select_image_path(path, add_to_catalog);
+                }
+            }
+            PickKind::Folder => {
+                if let Some(folder) = result {
+                    self.state.apply_import_folder(folder);
+                }
+            }
         }
     }
 
@@ -232,6 +341,7 @@ impl MufGuiApp {
 
 impl eframe::App for MufGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_pending_pick();
         // Адаптивное масштабирование интерфейса
         let (viewport_w, viewport_h) = {
             let rect = ctx.screen_rect();
@@ -396,26 +506,32 @@ impl eframe::App for MufGuiApp {
 impl MufGuiApp {
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         let t = self.state.t();
+        let colors = self.theme.colors();
+        let dark = self.theme.is_dark();
+        let accent = if dark { Color32::from_rgb(100, 200, 255) } else { Color32::from_rgb(21, 101, 192) };
+        let active_fill = colors.card_stroke;
+
+        // --- Row 1: app title + tabs (left) | language / theme / scale (right) ---
         ui.horizontal(|ui| {
-            // Левая часть: Название приложения, версия и вкладки
             ui.heading(
                 RichText::new("⚡ Mass USB Flasher")
                     .strong()
                     .color(Color32::from_rgb(100, 200, 255)),
             );
             ui.label(RichText::new(format!("v{}", VERSION)).weak());
-
             ui.add_space(8.0);
 
-            // --- TAB SWITCHER ---
+            // Uniform tab buttons: same active/inactive background treatment.
             let is_flashing = self.current_tab == AppTab::Flashing;
-            if ui
-                .selectable_label(
-                    is_flashing,
-                    RichText::new(format!("🔥 {}", t.tab_flashing)).strong().size(13.5),
-                )
-                .clicked()
-            {
+            let flash_btn = egui::Button::new(
+                RichText::new(format!("🔥 {}", t.tab_flashing))
+                    .strong()
+                    .size(13.5)
+                    .color(if is_flashing { accent } else { colors.text_muted }),
+            )
+            .fill(if is_flashing { active_fill } else { Color32::TRANSPARENT })
+            .rounding(Rounding::same(6.0));
+            if ui.add(flash_btn).clicked() {
                 self.current_tab = AppTab::Flashing;
             }
 
@@ -425,28 +541,24 @@ impl MufGuiApp {
             } else {
                 format!("⚡ {}", t.tab_benchmark)
             };
-            if ui
-                .selectable_label(
-                    is_bench,
-                    RichText::new(bench_label)
-                        .strong()
-                        .size(13.5)
-                        .color(if self.state.benchmark_active {
-                            Color32::from_rgb(255, 193, 7)
-                        } else if is_bench {
-                            Color32::from_rgb(100, 200, 255)
-                        } else {
-                            Color32::from_rgb(200, 205, 215)
-                        }),
-                )
-                .clicked()
-            {
+            let bench_color = if is_bench {
+                if self.state.benchmark_active {
+                    if dark { Color32::from_rgb(255, 193, 7) } else { Color32::from_rgb(176, 125, 0) }
+                } else {
+                    accent
+                }
+            } else {
+                colors.text_muted
+            };
+            let bench_btn = egui::Button::new(
+                RichText::new(bench_label).strong().size(13.5).color(bench_color),
+            )
+            .fill(if is_bench { active_fill } else { Color32::TRANSPARENT })
+            .rounding(Rounding::same(6.0));
+            if ui.add(bench_btn).clicked() {
                 self.current_tab = AppTab::Benchmark;
             }
 
-            ui.add_space(8.0);
-
-            // Правая часть: элементы управления языком, темой, масштабом
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .button(
@@ -461,12 +573,10 @@ impl MufGuiApp {
                 let theme_text = match self.theme {
                     GuiTheme::Dark => t.gui_theme_dark,
                     GuiTheme::Light => t.gui_theme_light,
+                    GuiTheme::Catppuccin => t.gui_theme_catppuccin,
                 };
                 if ui.button(RichText::new(theme_text)).clicked() {
-                    self.theme = match self.theme {
-                        GuiTheme::Dark => GuiTheme::Light,
-                        GuiTheme::Light => GuiTheme::Dark,
-                    };
+                    self.theme = self.theme.next();
                     ui.ctx().set_visuals(self.theme.visuals());
                 }
 
@@ -487,103 +597,89 @@ impl MufGuiApp {
                         ui.selectable_value(&mut self.ui_scale_mode, UiScaleMode::Scale175, "175%");
                         ui.selectable_value(&mut self.ui_scale_mode, UiScaleMode::Scale200, "200%");
                     });
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // --- Row 2: status badge + target controls + sidebar toggle (wraps if narrow) ---
+        ui.horizontal_wrapped(|ui| {
+            if self.current_tab == AppTab::Flashing {
+                let (status_text, bg_color, fg_color) = match self.state.status {
+                    AppStatus::Idle => (t.status_idle, Color32::from_rgb(60, 60, 70), Color32::WHITE),
+                    AppStatus::WaitingForDevices => (t.status_waiting, Color32::from_rgb(180, 110, 0), Color32::WHITE),
+                    AppStatus::Ready => (t.status_ready, Color32::from_rgb(34, 139, 34), Color32::WHITE),
+                    AppStatus::Running => (t.status_running, Color32::from_rgb(25, 118, 210), Color32::WHITE),
+                    AppStatus::Finished => (t.status_finished, Color32::from_rgb(142, 36, 170), Color32::WHITE),
+                };
+                egui::Frame::none()
+                    .fill(bg_color)
+                    .rounding(Rounding::same(4.0))
+                    .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(status_text).strong().size(12.0).color(fg_color));
+                    });
 
                 ui.separator();
 
-                // Центр/оставшееся пространство справа налево: целевое кол-во и статус-бейдж
-                if self.current_tab == AppTab::Flashing {
-                    let auto_color = if self.state.autotarget {
-                        Color32::from_rgb(76, 175, 80)
-                    } else {
-                        Color32::from_rgb(130, 135, 145)
-                    };
-                    if ui
-                        .small_button(RichText::new(format!("[{}]", t.gui_autotarget_btn)).color(auto_color).strong())
-                        .on_hover_text("Auto-target: matches total connected USB drives automatically")
-                        .clicked()
-                    {
-                        self.state.enable_autotarget();
-                    }
-
-                    if ui.button("➕").clicked() {
-                        self.state.increase_target();
-                    }
-                    ui.label(
-                        RichText::new(format!("{}", self.state.target_count))
-                            .strong()
-                            .size(15.0)
-                            .color(Color32::from_rgb(255, 215, 0)),
-                    );
-                    if ui.button("➖").clicked() {
-                        self.state.decrease_target();
-                    }
-                    ui.label(RichText::new(t.lbl_target).strong());
-
-                    ui.add_space(6.0);
-
-                    // Статус-бейдж
-                    let (status_text, bg_color, fg_color) = match self.state.status {
-                        AppStatus::Idle => (t.status_idle, Color32::from_rgb(60, 60, 70), Color32::WHITE),
-                        AppStatus::WaitingForDevices => (
-                            t.status_waiting,
-                            Color32::from_rgb(180, 110, 0),
-                            Color32::WHITE,
-                        ),
-                        AppStatus::Ready => (
-                            t.status_ready,
-                            Color32::from_rgb(34, 139, 34),
-                            Color32::WHITE,
-                        ),
-                        AppStatus::Running => (
-                            t.status_running,
-                            Color32::from_rgb(25, 118, 210),
-                            Color32::WHITE,
-                        ),
-                        AppStatus::Finished => (
-                            t.status_finished,
-                            Color32::from_rgb(142, 36, 170),
-                            Color32::WHITE,
-                        ),
-                    };
-
-                    egui::Frame::none()
-                        .fill(bg_color)
-                        .rounding(Rounding::same(4.0))
-                        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(status_text).strong().size(12.0).color(fg_color));
-                        });
-
-                    // Кнопка переключения сайдбара библиотеки образов
-                    if ui
-                        .selectable_label(
-                            self.show_images_sidebar,
-                            RichText::new(format!("{} ({})", t.gui_sidebar_toggle, self.state.catalog.images.len()))
-                                .strong(),
-                        )
-                        .clicked()
-                    {
-                        self.show_images_sidebar = !self.show_images_sidebar;
-                    }
-                } else {
-                    // Статус-бейдж для вкладки бенчмарка
-                    let (status_text, bg_color, fg_color) = if self.state.benchmark_active {
-                        (t.bench_summary_running, Color32::from_rgb(180, 110, 0), Color32::WHITE)
-                    } else if self.state.devices.is_empty() {
-                        (t.bench_no_devices, Color32::from_rgb(60, 60, 70), Color32::WHITE)
-                    } else {
-                        (t.bench_status_idle, Color32::from_rgb(34, 139, 34), Color32::WHITE)
-                    };
-
-                    egui::Frame::none()
-                        .fill(bg_color)
-                        .rounding(Rounding::same(4.0))
-                        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(status_text).strong().size(12.0).color(fg_color));
-                        });
+                ui.label(RichText::new(t.lbl_target).strong());
+                if ui.button("➖").clicked() {
+                    self.state.decrease_target();
                 }
-            });
+                ui.label(
+                    RichText::new(format!("{}", self.state.target_count))
+                        .strong()
+                        .size(15.0)
+                        .color(if self.theme.is_dark() {
+                            Color32::from_rgb(100, 200, 255)
+                        } else {
+                            Color32::from_rgb(21, 101, 192)
+                        }),
+                );
+                if ui.button("➕").clicked() {
+                    self.state.increase_target();
+                }
+                let auto_color = if self.state.autotarget {
+                    Color32::from_rgb(76, 175, 80)
+                } else {
+                    Color32::from_rgb(130, 135, 145)
+                };
+                if ui
+                    .small_button(RichText::new(format!("[{}]", t.gui_autotarget_btn)).color(auto_color).strong())
+                    .on_hover_text("Auto-target: matches total connected USB drives automatically")
+                    .clicked()
+                {
+                    self.state.enable_autotarget();
+                }
+
+                ui.separator();
+
+                if ui
+                    .selectable_label(
+                        self.show_images_sidebar,
+                        RichText::new(format!("{} ({})", t.gui_sidebar_toggle, self.state.catalog.images.len()))
+                            .strong(),
+                    )
+                    .clicked()
+                {
+                    self.show_images_sidebar = !self.show_images_sidebar;
+                }
+            } else {
+                let (status_text, bg_color, fg_color) = if self.state.benchmark_active {
+                    (t.bench_badge_running, Color32::from_rgb(180, 110, 0), Color32::WHITE)
+                } else if self.state.devices.is_empty() {
+                    (t.bench_badge_no_devices, Color32::from_rgb(60, 60, 70), Color32::WHITE)
+                } else {
+                    (t.bench_badge_idle, Color32::from_rgb(34, 139, 34), Color32::WHITE)
+                };
+                egui::Frame::none()
+                    .fill(bg_color)
+                    .rounding(Rounding::same(4.0))
+                    .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(status_text).strong().size(12.0).color(fg_color));
+                    });
+            }
         });
     }
 
@@ -596,6 +692,7 @@ impl MufGuiApp {
             .rounding(Rounding::same(6.0))
             .inner_margin(10.0)
             .show(ui, |ui| {
+                // Info row: label + work name + filename (truncates) + size.
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(t.lbl_image).strong());
 
@@ -629,25 +726,23 @@ impl MufGuiApp {
                     } else {
                         ui.label(RichText::new(t.image_none).weak());
                     }
+                });
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(t.gui_btn_open_once).clicked() {
-                            if let Some(path) = mass_usb_flasher::picker::pick_image_file() {
-                                self.state.select_image_path(path, false);
-                            }
-                        }
-                        if ui.button(t.gui_btn_catalog).clicked() {
-                            self.show_catalog_modal = true;
-                        }
-                        if ui
-                            .button(RichText::new(t.gui_btn_select).strong())
-                            .clicked()
-                        {
-                            if let Some(path) = mass_usb_flasher::picker::pick_image_file() {
-                                self.state.select_image_path(path, true);
-                            }
-                        }
-                    });
+                // Buttons on their own wrapping row so long localized labels never overlap.
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(RichText::new(t.gui_btn_select).strong())
+                        .clicked()
+                    {
+                        self.request_pick(PickKind::File(true));
+                    }
+                    if ui.button(t.gui_btn_catalog).clicked() {
+                        self.show_catalog_modal = true;
+                    }
+                    if ui.button(t.gui_btn_open_once).clicked() {
+                        self.request_pick(PickKind::File(false));
+                    }
                 });
 
                 // Строка SHA-256
@@ -692,94 +787,38 @@ impl MufGuiApp {
     fn render_benchmark_top_card(&mut self, ui: &mut egui::Ui) {
         let t = self.state.t();
         let colors = self.theme.colors();
+        let lang = self.state.lang;
         egui::Frame::none()
             .fill(colors.card_bg)
             .stroke(Stroke::new(1.0_f32, colors.card_stroke))
             .rounding(Rounding::same(6.0))
             .inner_margin(10.0)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // Title + subtitle on their own full-width lines (subtitle wraps).
+                ui.label(
+                    RichText::new(t.bench_title)
+                        .strong()
+                        .size(14.0)
+                        .color(Color32::from_rgb(100, 200, 255)),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(t.bench_subtitle).size(11.0).weak())
+                        .wrap(),
+                );
+                ui.add_space(8.0);
+
+                // Controls in a wrapping row of fixed label+combo groups. Selected
+                // values use compact labels; full descriptions live in the dropdown.
+                ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(t.bench_title)
-                                .strong()
-                                .size(14.0)
-                                .color(Color32::from_rgb(100, 200, 255)),
-                        );
-                        ui.label(
-                            RichText::new(t.bench_subtitle)
-                                .size(11.0)
-                                .weak(),
-                        );
-                    });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Чекбокс затирания таблицы разделов
-                        ui.checkbox(
-                            &mut self.state.benchmark_config.wipe_partitions,
-                            RichText::new(t.bench_wipe_partitions).strong().size(12.0),
-                        ).on_hover_text("Crucial: writes zeroes to sector 0 (MBR/GPT) and backup GPT at the end of the disk so OS releases volume locks");
-
-                        ui.add_space(10.0);
-
-                        let lang = self.state.lang;
-
-                        // Выбор режима очередности (Последовательно / Параллельно)
-                        let conc_label = match lang {
-                            mass_usb_flasher::i18n::Lang::Ru => self.state.benchmark_config.concurrency.label_ru(),
-                            mass_usb_flasher::i18n::Lang::En => self.state.benchmark_config.concurrency.label_en(),
+                        ui.label(RichText::new(t.bench_test_size).strong().size(12.0));
+                        let short = match lang {
+                            mass_usb_flasher::i18n::Lang::Ru => self.state.benchmark_config.test_size.short_ru(),
+                            mass_usb_flasher::i18n::Lang::En => self.state.benchmark_config.test_size.short_en(),
                         };
-
-                        egui::ComboBox::from_id_salt("bench_concurrency_combo")
-                            .selected_text(RichText::new(conc_label).strong().color(Color32::from_rgb(76, 175, 80)))
-                            .show_ui(ui, |ui| {
-                                for &c in &[BenchmarkConcurrency::Sequential, BenchmarkConcurrency::Parallel] {
-                                    let l = match lang {
-                                        mass_usb_flasher::i18n::Lang::Ru => c.label_ru(),
-                                        mass_usb_flasher::i18n::Lang::En => c.label_en(),
-                                    };
-                                    ui.selectable_value(&mut self.state.benchmark_config.concurrency, c, l);
-                                }
-                            })
-                            .response
-                            .on_hover_text("Sequential: tests one drive at a time. Strongly recommended when using USB hubs to prevent bus power drop and xHCI resets.");
-
-                        ui.label(RichText::new(t.bench_lbl_concurrency).strong());
-
-                        ui.add_space(10.0);
-
-                        // Выбор режима (Обычный / Детальный с термодиагностикой перегрева)
-                        let mode_label = match lang {
-                            mass_usb_flasher::i18n::Lang::Ru => self.state.benchmark_config.mode.label_ru(),
-                            mass_usb_flasher::i18n::Lang::En => self.state.benchmark_config.mode.label_en(),
-                        };
-
-                        egui::ComboBox::from_id_salt("bench_mode_combo")
-                            .selected_text(RichText::new(mode_label).strong().color(Color32::from_rgb(100, 200, 255)))
-                            .show_ui(ui, |ui| {
-                                for &m in &[BenchmarkMode::Detailed, BenchmarkMode::Standard] {
-                                    let l = match lang {
-                                        mass_usb_flasher::i18n::Lang::Ru => m.label_ru(),
-                                        mass_usb_flasher::i18n::Lang::En => m.label_en(),
-                                    };
-                                    ui.selectable_value(&mut self.state.benchmark_config.mode, m, l);
-                                }
-                            })
-                            .response
-                            .on_hover_text("Detailed mode monitors controller thermal disconnections, gives 3s cool-down pauses and auto-recovers to diagnose overheating vs hardware failure");
-
-                        ui.label(RichText::new(t.bench_lbl_mode).strong());
-
-                        ui.add_space(10.0);
-
-                        // Выбор объёма теста
-                        let current_size_label = match lang {
-                            mass_usb_flasher::i18n::Lang::Ru => self.state.benchmark_config.test_size.label_ru(),
-                            mass_usb_flasher::i18n::Lang::En => self.state.benchmark_config.test_size.label_en(),
-                        };
-
                         egui::ComboBox::from_id_salt("bench_test_size_combo")
-                            .selected_text(current_size_label)
+                            .width(130.0)
+                            .selected_text(short)
                             .show_ui(ui, |ui| {
                                 for &size in &[
                                     BenchmarkTestSize::Size256MB,
@@ -793,16 +832,65 @@ impl MufGuiApp {
                                         mass_usb_flasher::i18n::Lang::Ru => size.label_ru(),
                                         mass_usb_flasher::i18n::Lang::En => size.label_en(),
                                     };
-                                    ui.selectable_value(
-                                        &mut self.state.benchmark_config.test_size,
-                                        size,
-                                        label,
-                                    );
+                                    ui.selectable_value(&mut self.state.benchmark_config.test_size, size, label);
                                 }
                             });
-                        ui.label(RichText::new(t.bench_test_size).strong());
+                    });
+
+                    ui.add_space(16.0);
+
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(t.bench_lbl_mode).strong().size(12.0));
+                        let short = match lang {
+                            mass_usb_flasher::i18n::Lang::Ru => self.state.benchmark_config.mode.short_ru(),
+                            mass_usb_flasher::i18n::Lang::En => self.state.benchmark_config.mode.short_en(),
+                        };
+                        egui::ComboBox::from_id_salt("bench_mode_combo")
+                            .width(130.0)
+                            .selected_text(RichText::new(short).strong().color(Color32::from_rgb(100, 200, 255)))
+                            .show_ui(ui, |ui| {
+                                for &m in &[BenchmarkMode::Detailed, BenchmarkMode::Standard] {
+                                    let l = match lang {
+                                        mass_usb_flasher::i18n::Lang::Ru => m.label_ru(),
+                                        mass_usb_flasher::i18n::Lang::En => m.label_en(),
+                                    };
+                                    ui.selectable_value(&mut self.state.benchmark_config.mode, m, l);
+                                }
+                            })
+                            .response
+                            .on_hover_text("Detailed mode monitors controller thermal disconnections, gives 3s cool-down pauses and auto-recovers to diagnose overheating vs hardware failure");
+                    });
+
+                    ui.add_space(16.0);
+
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(t.bench_lbl_concurrency).strong().size(12.0));
+                        let short = match lang {
+                            mass_usb_flasher::i18n::Lang::Ru => self.state.benchmark_config.concurrency.short_ru(),
+                            mass_usb_flasher::i18n::Lang::En => self.state.benchmark_config.concurrency.short_en(),
+                        };
+                        egui::ComboBox::from_id_salt("bench_concurrency_combo")
+                            .width(160.0)
+                            .selected_text(RichText::new(short).strong().color(Color32::from_rgb(76, 175, 80)))
+                            .show_ui(ui, |ui| {
+                                for &c in &[BenchmarkConcurrency::Sequential, BenchmarkConcurrency::Parallel] {
+                                    let l = match lang {
+                                        mass_usb_flasher::i18n::Lang::Ru => c.label_ru(),
+                                        mass_usb_flasher::i18n::Lang::En => c.label_en(),
+                                    };
+                                    ui.selectable_value(&mut self.state.benchmark_config.concurrency, c, l);
+                                }
+                            })
+                            .response
+                            .on_hover_text("Sequential: tests one drive at a time. Strongly recommended when using USB hubs to prevent bus power drop and xHCI resets.");
                     });
                 });
+
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut self.state.benchmark_config.wipe_partitions,
+                    RichText::new(t.bench_wipe_partitions).strong().size(12.0),
+                ).on_hover_text("Crucial: writes zeroes to sector 0 (MBR/GPT) and backup GPT at the end of the disk so OS releases volume locks");
             });
     }
 
@@ -813,7 +901,7 @@ impl MufGuiApp {
         ui.horizontal(|ui| {
             ui.heading(RichText::new(t.gui_sidebar_title).size(15.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("✕").on_hover_text("Hide sidebar").clicked() {
+                if ui.small_button("✕").on_hover_text(t.gui_sidebar_hide).clicked() {
                     self.show_images_sidebar = false;
                 }
             });
@@ -822,22 +910,18 @@ impl MufGuiApp {
         ui.add_space(4.0);
 
         ui.horizontal(|ui| {
-            if ui.button("➕ Add...").clicked() {
-                if let Some(path) = mass_usb_flasher::picker::pick_image_file() {
-                    self.state.select_image_path(path, true);
-                }
+            if ui.button(t.gui_sidebar_add).clicked() {
+                self.request_pick(PickKind::File(true));
             }
-            if ui.button("📂 Folder...").clicked() {
-                if let Some(folder) = mass_usb_flasher::picker::pick_image_folder() {
-                    self.state.apply_import_folder(folder);
-                }
+            if ui.button(t.gui_sidebar_folder).clicked() {
+                self.request_pick(PickKind::Folder);
             }
         });
 
         ui.add_space(6.0);
         ui.add(
             egui::TextEdit::singleline(&mut self.sidebar_search)
-                .hint_text("🔍 Search images…")
+                .hint_text(t.gui_sidebar_search)
                 .desired_width(ui.available_width()),
         );
 
@@ -859,7 +943,7 @@ impl MufGuiApp {
                         ui.label(RichText::new("📁").size(28.0).weak());
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("No images in library.\nClick 'Add' or drag-and-drop file here.")
+                            RichText::new(t.gui_sidebar_empty)
                                 .weak()
                                 .size(12.0),
                         );
@@ -876,62 +960,58 @@ impl MufGuiApp {
                     }
 
                     let is_selected = current_path.as_ref() == Some(&entry.path);
+                    // Highlight selection with a bold accent border instead of
+                    // inverting colors, so it reads well on light and dark themes.
                     let stroke_color = if is_selected {
                         Color32::from_rgb(33, 150, 243)
                     } else {
                         colors.card_stroke
                     };
-                    let bg_color = if is_selected {
-                        Color32::from_rgb(28, 45, 65)
-                    } else {
-                        colors.empty_box_bg
-                    };
+                    let bg_color = colors.empty_box_bg;
 
                     egui::Frame::none()
                         .fill(bg_color)
-                        .stroke(Stroke::new(if is_selected { 1.5_f32 } else { 1.0_f32 }, stroke_color))
+                        .stroke(Stroke::new(if is_selected { 2.5_f32 } else { 1.0_f32 }, stroke_color))
                         .rounding(Rounding::same(6.0))
                         .inner_margin(8.0)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let name_label = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&entry.work_name)
-                                            .strong()
-                                            .size(13.0)
-                                            .color(if is_selected {
-                                                Color32::from_rgb(100, 200, 255)
-                                            } else {
-                                                colors.text_primary
-                                            }),
-                                    )
-                                    .sense(egui::Sense::click()),
-                                );
-                                if name_label.clicked() {
-                                    to_select_index = Some(idx);
-                                }
+                            // Whole plaque clickable via a click-sensed scope (the
+                            // delete button inside still consumes its own clicks).
+                            let inner = ui.scope_builder(
+                                egui::UiBuilder::new().sense(egui::Sense::click()),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&entry.work_name)
+                                                .strong()
+                                                .size(13.0)
+                                                .color(colors.text_primary),
+                                        );
 
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("🗑").on_hover_text("Delete from catalog").clicked() {
-                                        to_delete_index = Some(idx);
-                                    }
-                                    if is_selected {
-                                        ui.label(RichText::new("✔").color(Color32::from_rgb(76, 175, 80)).strong());
-                                    }
-                                });
-                            });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.small_button("🗑").on_hover_text(t.cat_hint_d).clicked() {
+                                                to_delete_index = Some(idx);
+                                            }
+                                            if is_selected {
+                                                ui.label(RichText::new("✔").color(Color32::from_rgb(76, 175, 80)).strong());
+                                            }
+                                        });
+                                    });
 
-                            let gb = entry.size_bytes as f64 / 1e9;
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{:.2} GB", gb)).weak().size(11.0));
-                                if entry.sha256.len() >= 8 {
-                                    ui.label(RichText::new(format!("SHA: {}…", &entry.sha256[..8])).weak().size(11.0));
-                                }
-                            });
-
-                            let btn_text = if is_selected { "✔ Active" } else { "Select" };
-                            if ui.button(btn_text).clicked() {
+                                    let gb = entry.size_bytes as f64 / 1e9;
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(format!("{:.2} GB", gb)).weak().size(11.0));
+                                        if entry.sha256.len() >= 8 {
+                                            ui.label(RichText::new(format!("SHA: {}…", &entry.sha256[..8])).weak().size(11.0));
+                                        }
+                                    });
+                                },
+                            );
+                            if inner.response.clicked() {
                                 to_select_index = Some(idx);
+                            }
+                            if inner.response.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                         });
                     ui.add_space(4.0);
@@ -994,7 +1074,7 @@ impl MufGuiApp {
         let mut stop_beacon_slot = None;
 
         // Таблица устройств
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Grid::new("devices_grid")
@@ -1010,7 +1090,7 @@ impl MufGuiApp {
                         ui.label(RichText::new(t.th_serial).strong().weak());
                         ui.label(RichText::new(t.th_status).strong().weak());
                         ui.label(RichText::new(t.th_progress).strong().weak());
-                        ui.label(RichText::new("Actions").strong().weak());
+                        ui.label(RichText::new(t.th_actions).strong().weak());
                         ui.end_row();
 
                         for (n, slot) in &self.state.devices {
@@ -1071,7 +1151,7 @@ impl MufGuiApp {
                                                 .text(format!("{:>5.1}%", slot.progress * 100.0))
                                                 .desired_width(110.0),
                                         );
-                                        let msg = if slot.message.is_empty() { "Retrying…" } else { &slot.message };
+                                        let msg = if slot.message.is_empty() { t.slot_retrying } else { &slot.message };
                                         ui.label(RichText::new(msg).color(Color32::from_rgb(255, 179, 0)).size(11.0));
                                     });
                                 }
@@ -1079,7 +1159,7 @@ impl MufGuiApp {
                                     ui.label(RichText::new("100.0%  ✔").strong().color(Color32::from_rgb(76, 175, 80)));
                                 }
                                 SlotStatus::Failed => {
-                                    let msg = if slot.message.is_empty() { "ERROR" } else { &slot.message };
+                                    let msg = if slot.message.is_empty() { t.slot_failed } else { &slot.message };
                                     ui.label(RichText::new(msg).color(Color32::from_rgb(244, 67, 54)).size(11.0));
                                 }
                                 _ => {
@@ -1140,11 +1220,10 @@ impl MufGuiApp {
         ui.horizontal(|ui| {
             ui.heading(RichText::new(t.tab_benchmark).size(17.0).strong());
             ui.label(
-                RichText::new(format!(
-                    "({} connected, {} testing)",
-                    total_count, active_count
-                ))
-                .weak(),
+                RichText::new(t.bench_connected_fmt
+                    .replacen("{}", &total_count.to_string(), 1)
+                    .replacen("{}", &active_count.to_string(), 1))
+                    .weak(),
             );
         });
 
@@ -1171,9 +1250,9 @@ impl MufGuiApp {
         }
 
         let mut start_bench_single = None;
-        let mut stop_bench = false;
+        let mut stop_bench_single = None;
 
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Grid::new("benchmark_grid")
@@ -1188,7 +1267,7 @@ impl MufGuiApp {
                         ui.label(RichText::new(t.bench_col_stability).strong().weak());
                         ui.label(RichText::new(t.bench_col_read).strong().weak());
                         ui.label(RichText::new(t.bench_col_integrity).strong().weak());
-                        ui.label(RichText::new("Stability Graph").strong().weak());
+                        ui.label(RichText::new(t.bench_col_graph).strong().weak());
                         ui.label(RichText::new(t.bench_col_actions).strong().weak());
                         ui.end_row();
 
@@ -1222,14 +1301,28 @@ impl MufGuiApp {
                                 BenchmarkPhase::Cancelled => (t.bench_status_cancelled, Color32::from_rgb(255, 179, 0)),
                             };
 
+                            // Theme-aware status plaque: dark tint + bright text on
+                            // dark themes; light tint + deep text on light themes
+                            // (avoids blue-on-blue / low contrast).
+                            let (plaque_fill, plaque_text) = if self.theme.is_dark() {
+                                (status_color.linear_multiply(0.2), status_color)
+                            } else {
+                                let c = status_color.to_array();
+                                let tint = Color32::from_rgb(
+                                    (255.0 * 0.82 + c[0] as f32 * 0.18) as u8,
+                                    (255.0 * 0.82 + c[1] as f32 * 0.18) as u8,
+                                    (255.0 * 0.82 + c[2] as f32 * 0.18) as u8,
+                                );
+                                (tint, status_color.linear_multiply(0.72))
+                            };
                             ui.vertical(|ui| {
                                 egui::Frame::none()
-                                    .fill(status_color.linear_multiply(0.2))
+                                    .fill(plaque_fill)
                                     .stroke(Stroke::new(1.0_f32, status_color))
                                     .rounding(Rounding::same(4.0))
                                     .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new(status_text).color(status_color).strong().size(11.5));
+                                        ui.label(RichText::new(status_text).color(plaque_text).strong().size(11.5));
                                     });
 
                                 ui.add_space(2.0);
@@ -1254,10 +1347,9 @@ impl MufGuiApp {
                                             .color(Color32::from_rgb(255, 152, 0)),
                                     );
                                     ui.label(
-                                        RichText::new(format!(
-                                            "min {:.1} | max {:.1}",
-                                            res.write_metrics.min_mbps, res.write_metrics.max_mbps
-                                        ))
+                                        RichText::new(t.bench_minmax_fmt
+                                            .replacen("{:.1}", &format!("{:.1}", res.write_metrics.min_mbps), 1)
+                                            .replacen("{:.1}", &format!("{:.1}", res.write_metrics.max_mbps), 1))
                                         .size(10.5)
                                         .weak(),
                                     );
@@ -1313,10 +1405,10 @@ impl MufGuiApp {
                                             .color(Color32::from_rgb(0, 230, 118)),
                                     );
                                     ui.label(
-                                        RichText::new(format!(
-                                            "min {:.1} | max {:.1} (stab {:.0}%)",
-                                            res.read_metrics.min_mbps, res.read_metrics.max_mbps, res.read_metrics.stability_pct
-                                        ))
+                                        RichText::new(t.bench_minmax_stab_fmt
+                                            .replacen("{:.1}", &format!("{:.1}", res.read_metrics.min_mbps), 1)
+                                            .replacen("{:.1}", &format!("{:.1}", res.read_metrics.max_mbps), 1)
+                                            .replacen("{:.0}", &format!("{:.0}", res.read_metrics.stability_pct), 1))
                                         .size(10.5)
                                         .weak(),
                                     );
@@ -1347,14 +1439,14 @@ impl MufGuiApp {
                                         );
                                     } else {
                                         ui.label(
-                                            RichText::new(format!("❌ {} ERRORS", res.verify_errors))
+                                            RichText::new(t.bench_errors_fmt.replace("{}", &res.verify_errors.to_string()))
                                                 .strong()
                                                 .color(Color32::from_rgb(244, 67, 54))
                                                 .size(11.5),
                                         );
                                     }
                                     if res.partitions_wiped {
-                                        ui.label(RichText::new("MBR/GPT wiped ✔").weak().size(10.0));
+                                        ui.label(RichText::new(t.bench_wiped).weak().size(10.0));
                                     }
                                     if res.controller_disconnects > 0 {
                                         let disc_msg = match self.state.lang {
@@ -1380,26 +1472,30 @@ impl MufGuiApp {
                                 .unwrap_or(&empty_samples);
 
                             ui.vertical(|ui| {
-                                draw_speed_sparkline(ui, write_samples, read_samples, 150.0, 34.0);
+                                draw_speed_sparkline(ui, write_samples, read_samples, 150.0, 34.0, &colors, t.bench_no_data);
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("■ Write").size(9.5).color(Color32::from_rgb(255, 152, 0)));
-                                    ui.label(RichText::new("■ Read").size(9.5).color(Color32::from_rgb(0, 230, 118)));
+                                    ui.label(RichText::new(t.bench_legend_write).size(9.5).color(Color32::from_rgb(255, 152, 0)));
+                                    ui.label(RichText::new(t.bench_legend_read).size(9.5).color(Color32::from_rgb(0, 230, 118)));
                                 });
                             });
 
                             // Col 8: Actions
                             ui.vertical(|ui| {
+                                let dark = self.theme.is_dark();
                                 if is_active {
-                                    if ui.small_button(RichText::new(t.bench_btn_stop).color(Color32::from_rgb(255, 100, 100))).clicked() {
-                                        stop_bench = true;
+                                    let stop_color = if dark { Color32::from_rgb(255, 100, 100) } else { Color32::from_rgb(211, 47, 47) };
+                                    if ui.small_button(RichText::new(t.bench_btn_stop_short).color(stop_color)).on_hover_text(t.bench_btn_stop).clicked() {
+                                        stop_bench_single = Some(*n);
                                     }
                                 } else {
+                                    let bench_color = if dark { Color32::from_rgb(100, 200, 255) } else { Color32::from_rgb(25, 118, 210) };
                                     let btn = egui::Button::new(
-                                        RichText::new(t.bench_btn_single)
+                                        RichText::new(t.bench_btn_single_short)
                                             .strong()
-                                            .color(Color32::from_rgb(100, 200, 255)),
-                                    );
-                                    if ui.add_enabled(!self.state.benchmark_active, btn).on_hover_text("Wipes partition table and runs benchmark on this drive").clicked() {
+                                            .color(bench_color),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend);
+                                    if ui.add_enabled(!self.state.benchmark_active, btn).on_hover_text(t.bench_single_hover).clicked() {
                                         start_bench_single = Some(*n);
                                     }
                                 }
@@ -1413,8 +1509,8 @@ impl MufGuiApp {
         if let Some(disk_num) = start_bench_single {
             self.state.start_benchmark_single(disk_num);
         }
-        if stop_bench {
-            self.state.stop_benchmark();
+        if let Some(n) = stop_bench_single {
+            self.state.stop_benchmark_single(n);
         }
     }
 
@@ -1430,10 +1526,10 @@ impl MufGuiApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("⚡ FLASH DRIVE BENCHMARK IN PROGRESS… TESTING WRITE & READ STABILITY")
+                            RichText::new(t.bench_banner_running)
                                 .strong()
                                 .size(13.5)
-                                .color(Color32::from_rgb(100, 200, 255)),
+                                .color(Color32::WHITE),
                         );
                     });
                 });
@@ -1456,7 +1552,8 @@ impl MufGuiApp {
             ui.add_space(6.0);
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            // Start / Stop sizes to its label (no full-width stretch, no ugly wrap).
             if self.state.benchmark_active {
                 let stop_btn = egui::Button::new(
                     RichText::new(t.bench_btn_stop)
@@ -1464,8 +1561,8 @@ impl MufGuiApp {
                         .strong()
                         .color(Color32::WHITE),
                 )
-                .fill(Color32::from_rgb(211, 47, 47))
-                .min_size(Vec2::new(180.0, 36.0));
+                .fill(Color32::from_rgb(198, 40, 40))
+                .min_size(Vec2::new(0.0, 38.0));
 
                 if ui.add(stop_btn).clicked() {
                     self.state.stop_benchmark();
@@ -1476,10 +1573,10 @@ impl MufGuiApp {
                     RichText::new(t.bench_btn_run_all)
                         .size(15.0)
                         .strong()
-                        .color(if can_start { Color32::WHITE } else { Color32::from_rgb(140, 140, 140) }),
+                        .color(if can_start { Color32::WHITE } else { Color32::from_rgb(150, 150, 150) }),
                 )
-                .fill(if can_start { Color32::from_rgb(46, 125, 50) } else { Color32::from_rgb(45, 50, 45) })
-                .min_size(Vec2::new(180.0, 36.0));
+                .fill(if can_start { Color32::from_rgb(46, 125, 50) } else { Color32::from_rgb(60, 64, 60) })
+                .min_size(Vec2::new(0.0, 38.0));
 
                 if ui.add_enabled(can_start, start_btn).clicked() {
                     self.state.start_benchmark_all();
@@ -1488,11 +1585,11 @@ impl MufGuiApp {
 
             ui.add_space(10.0);
 
-            if ui.button(if self.show_log_panel { "📜 Hide Log" } else { "📜 Log" }).clicked() {
+            if ui.button(if self.show_log_panel { t.gui_log_hide } else { t.gui_log_btn }).clicked() {
                 self.show_log_panel = !self.show_log_panel;
             }
 
-            if ui.button("❓ Help").clicked() {
+            if ui.button(t.gui_help_btn).clicked() {
                 self.show_help_modal = true;
             }
 
@@ -1511,6 +1608,7 @@ impl MufGuiApp {
 
     fn render_bottom_bar(&mut self, ui: &mut egui::Ui) {
         let t = self.state.t();
+        let colors = self.theme.colors();
 
         // 1. OVERALL PROGRESS & ANIMATED COMPLETION BANNER
         if self.state.status == AppStatus::Finished {
@@ -1530,7 +1628,7 @@ impl MufGuiApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("🎉 FLASHING COMPLETE! ALL TARGET FLASH DRIVES READY ✔")
+                            RichText::new(t.flash_banner_done)
                                 .strong()
                                 .size(15.0)
                                 .color(Color32::BLACK),
@@ -1538,7 +1636,7 @@ impl MufGuiApp {
                         if let Some(elapsed) = self.state.elapsed_secs() {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new(format!("Elapsed: {}", format_elapsed(elapsed)))
+                                    RichText::new(t.elapsed_fmt.replace("{}", &format_elapsed(elapsed)))
                                         .strong()
                                         .color(Color32::BLACK),
                                 );
@@ -1556,8 +1654,8 @@ impl MufGuiApp {
             let speed_str = self
                 .state
                 .per_device_speed_mbps()
-                .map(|s| format!("{:.1} MB/s/drive", s))
-                .unwrap_or_else(|| "calculating…".to_string());
+                .map(|s| t.speed_per_drive_fmt.replace("{:.1}", &format!("{:.1}", s)))
+                .unwrap_or_else(|| t.calculating.to_string());
 
             let eta_str = if let Some(speed_mbps) = self.state.per_device_speed_mbps() {
                 let active_count = self.state.active_slots().len().max(1);
@@ -1569,7 +1667,7 @@ impl MufGuiApp {
                     "—".to_string()
                 }
             } else {
-                "calculating…".to_string()
+                t.calculating.to_string()
             };
 
             ui.horizontal(|ui| {
@@ -1584,10 +1682,10 @@ impl MufGuiApp {
                 ui.separator();
                 ui.label(RichText::new(format!("⚡ {}", speed_str)).color(Color32::from_rgb(33, 150, 243)));
                 ui.separator();
-                ui.label(RichText::new(format!("⏳ ETA: {}", eta_str)).color(Color32::from_rgb(255, 193, 7)));
+                ui.label(RichText::new(format!("⏳ {}: {}", t.lbl_eta, eta_str)).color(colors.accent_gold));
                 if let Some(elapsed) = self.state.elapsed_secs() {
                     ui.separator();
-                    ui.label(RichText::new(format!("Elapsed: {}", format_elapsed(elapsed))).weak());
+                    ui.label(RichText::new(t.elapsed_fmt.replace("{}", &format_elapsed(elapsed))).weak());
                 }
             });
             ui.add_space(2.0);
@@ -1601,7 +1699,7 @@ impl MufGuiApp {
         }
 
         // КНОПКИ ДЕЙСТВИЙ
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             // Кнопка ЗАПУСКА ЗАПИСИ
             let can_start = self.state.status == AppStatus::Ready && self.state.image_sha256.is_some();
             let start_btn = egui::Button::new(
@@ -1636,11 +1734,11 @@ impl MufGuiApp {
 
             ui.add_space(10.0);
 
-            if ui.button(if self.show_log_panel { "📜 Hide Log" } else { "📜 Log" }).clicked() {
+            if ui.button(if self.show_log_panel { t.gui_log_hide } else { t.gui_log_btn }).clicked() {
                 self.show_log_panel = !self.show_log_panel;
             }
 
-            if ui.button("❓ Help").clicked() {
+            if ui.button(t.gui_help_btn).clicked() {
                 self.show_help_modal = true;
             }
 
@@ -1663,10 +1761,10 @@ impl MufGuiApp {
         // Панель заголовка и управления логом
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("📜 {}", t.gui_title_log)).strong().size(13.0));
-            ui.label(RichText::new(format!("({} entries)", self.state.log.len())).weak().size(11.0));
+            ui.label(RichText::new(t.gui_log_entries_fmt.replace("{}", &self.state.log.len().to_string())).weak().size(11.0));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("✕ Close").clicked() {
+                if ui.small_button(t.gui_log_close).clicked() {
                     self.show_log_panel = false;
                 }
                 if ui.small_button(t.gui_log_clear).clicked() {
@@ -1714,14 +1812,10 @@ impl MufGuiApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button(t.cat_hint_a).clicked() {
-                        if let Some(path) = mass_usb_flasher::picker::pick_image_file() {
-                            self.state.select_image_path(path, true);
-                        }
+                        self.request_pick(PickKind::File(true));
                     }
                     if ui.button(t.cat_hint_f).clicked() {
-                        if let Some(folder) = mass_usb_flasher::picker::pick_image_folder() {
-                            self.state.apply_import_folder(folder);
-                        }
+                        self.request_pick(PickKind::Folder);
                     }
                 });
                 ui.separator();
@@ -1731,10 +1825,10 @@ impl MufGuiApp {
                         .striped(true)
                         .spacing(Vec2::new(12.0, 8.0))
                         .show(ui, |ui| {
-                            ui.label(RichText::new("Work Name").strong());
-                            ui.label(RichText::new("Size").strong());
+                            ui.label(RichText::new(t.cat_col_workname).strong());
+                            ui.label(RichText::new(t.cat_col_size).strong());
                             ui.label(RichText::new("SHA256").strong());
-                            ui.label(RichText::new("Actions").strong());
+                            ui.label(RichText::new(t.cat_col_actions).strong());
                             ui.end_row();
 
                             for (i, entry) in self.state.catalog.images.iter().enumerate() {
@@ -1749,7 +1843,7 @@ impl MufGuiApp {
                                     .on_hover_text(&entry.sha256);
 
                                 ui.horizontal(|ui| {
-                                    if ui.button("✔ Select").clicked() {
+                                    if ui.button(t.cat_hint_enter).clicked() {
                                         select_index = Some(i);
                                     }
                                     if ui.button("🗑").clicked() {
@@ -1784,28 +1878,28 @@ impl MufGuiApp {
         egui::Window::new(t.title_help)
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
-            .default_size([540.0, 420.0])
+            .resizable(true)
+            .default_size([620.0, 460.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.heading("Mass USB Flasher");
-                ui.label("Mass USB Flash Drive Imaging Utility");
+                ui.label(t.help_subtitle);
                 ui.separator();
 
-                ui.label(RichText::new("Workflow:").strong());
-                ui.label("1. Connect target USB drives (they will appear in the table).");
-                ui.label("2. Select an image file (Open Image or Catalog).");
-                ui.label("3. Wait for SHA-256 computation to finish.");
-                ui.label("4. Adjust target count if needed (+/- buttons).");
-                ui.label("5. Click [Start Flashing].");
-                ui.label("6. Once write is complete, click [Ready for Next Batch] to flash the next batch!");
+                ui.label(RichText::new(t.help_workflow).strong());
+                ui.add(egui::Label::new(t.help_step1).wrap());
+                ui.add(egui::Label::new(t.help_step2).wrap());
+                ui.add(egui::Label::new(t.help_step3).wrap());
+                ui.add(egui::Label::new(t.help_step4).wrap());
+                ui.add(egui::Label::new(t.help_step5).wrap());
+                ui.add(egui::Label::new(t.help_step6).wrap());
 
                 ui.add_space(8.0);
-                ui.label(RichText::new("Key Features:").strong());
-                ui.label("• Zero-overhead broadcast writer using lock-free bus_writer");
-                ui.label("• Windows raw disk offline bypass (IOCTL_DISK_SET_DISK_ATTRIBUTES)");
-                ui.label("• Taskbar and window progress integration");
-                ui.label("• Multi-language interface (EN / RU)");
+                ui.label(RichText::new(t.help_features).strong());
+                ui.add(egui::Label::new(t.help_feat1).wrap());
+                ui.add(egui::Label::new(t.help_feat2).wrap());
+                ui.add(egui::Label::new(t.help_feat3).wrap());
+                ui.add(egui::Label::new(t.help_feat4).wrap());
                 ui.separator();
 
                 ui.vertical_centered(|ui| {
@@ -1900,26 +1994,28 @@ fn draw_speed_sparkline(
     read_samples: &[f32],
     width: f32,
     height: f32,
+    colors: &ThemeColors,
+    no_data: &str,
 ) {
     let desired_size = Vec2::new(width, height);
     let (rect, _resp) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
     let painter = ui.painter_at(rect);
 
-    // Фоновая плашка
-    painter.rect_filled(rect, Rounding::same(3.0), Color32::from_rgb(20, 22, 28));
+    // Фоновая плашка (в цвет темы)
+    painter.rect_filled(rect, Rounding::same(3.0), colors.graph_bg);
     painter.rect_stroke(
         rect,
         Rounding::same(3.0),
-        Stroke::new(1.0_f32, Color32::from_rgb(45, 48, 58)),
+        Stroke::new(1.0_f32, colors.graph_grid),
     );
 
     if write_samples.is_empty() && read_samples.is_empty() {
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "No data",
+            no_data,
             egui::FontId::proportional(10.0),
-            Color32::from_rgb(90, 95, 110),
+            colors.text_muted,
         );
         return;
     }

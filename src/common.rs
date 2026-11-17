@@ -51,9 +51,9 @@ pub fn handle_elevation_args() {
     }
 }
 
-/// Ensures the current process runs with administrative / root privileges.
+/// Ensures the current process runs with administrative / root privileges on Linux.
 /// If not, it requests elevation (via Polkit / pkexec in GUI or sudo in terminal).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub fn ensure_elevated(is_gui: bool) -> bool {
     handle_elevation_args();
 
@@ -130,6 +130,121 @@ pub fn ensure_elevated(is_gui: bool) -> bool {
         std::process::Command::new("pkexec")
             .arg(&exe)
             .args(&child_args)
+            .status()
+    } else {
+        std::process::Command::new("sudo")
+            .arg("-E")
+            .arg(&exe)
+            .args(&child_args)
+            .status()
+            .or_else(|_| {
+                std::process::Command::new("sudo")
+                    .arg(&exe)
+                    .args(&child_args)
+                    .status()
+            })
+    };
+
+    match status {
+        Ok(s) => {
+            std::process::exit(s.code().unwrap_or(1));
+        }
+        Err(e) => {
+            eprintln!("[!] Elevation failed: {}", e);
+            false
+        }
+    }
+}
+
+/// Hide this (launcher) process's Dock icon so that only the elevated app
+/// shows a single, working Dock icon instead of two. Uses the raw ObjC runtime
+/// (NSApplicationActivationPolicyProhibited = 2) to avoid extra framework deps.
+#[cfg(target_os = "macos")]
+fn hide_dock_icon() {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    unsafe {
+        if let Some(cls) = AnyClass::get(c"NSApplication") {
+            let app: *mut AnyObject = msg_send![cls, sharedApplication];
+            if !app.is_null() {
+                let _: () = msg_send![app, setActivationPolicy: 2isize];
+            }
+        }
+    }
+}
+
+/// UID of the logged-in (console) GUI user.
+#[cfg(target_os = "macos")]
+fn console_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/dev/console").ok().map(|m| m.uid()).filter(|u| *u != 0)
+}
+
+/// Ensures the current process runs with administrative / root privileges on macOS.
+///
+/// Authentication uses the NATIVE system dialog (SecurityAgent, supports Touch ID
+/// / password) via `osascript ... with administrator privileges` — never a custom
+/// password text field. The privileged command is wrapped in `launchctl asuser
+/// <uid>`, which adopts the user's Aqua Mach bootstrap namespace and audit session
+/// WITHOUT changing credentials (still root). This matters because the
+/// authtrampoline alone launches the app in a non-Aqua context where
+/// DiskArbitration is unreachable (diskutil fails -> volumes never unmount -> raw
+/// disk open returns permission denied) and window minimize misbehaves. Placing
+/// the root app in the user's Aqua session keeps DiskArbitration and normal window
+/// management working.
+#[cfg(target_os = "macos")]
+pub fn ensure_elevated(is_gui: bool) -> bool {
+    handle_elevation_args();
+
+    if is_admin() {
+        return true;
+    }
+
+    if std::env::args().any(|a| a == "--elevated-attempt") {
+        eprintln!("[!] Administrator/root rights are required to access disk devices.");
+        return false;
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[!] Failed to determine current executable: {}", e);
+            return false;
+        }
+    };
+
+    let is_terminal = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+
+    let mut child_args = Vec::new();
+    child_args.push("--elevated-attempt".to_string());
+    for arg in std::env::args().skip(1) {
+        if !arg.starts_with("--env-") && arg != "--elevated-attempt" {
+            child_args.push(arg);
+        }
+    }
+
+    // Only the elevated app should own a Dock icon.
+    if is_gui {
+        hide_dock_icon();
+    }
+
+    let status = if is_gui && !is_terminal {
+        // Build: launchctl asuser <uid> "<exe>" "<arg>"...  (root kept, Aqua session)
+        let prefix = match console_uid() {
+            Some(uid) => format!("launchctl asuser {} ", uid),
+            None => String::new(),
+        };
+        let mut script_cmd = format!("{}\"{}\"", prefix, exe.display());
+        for arg in &child_args {
+            script_cmd.push_str(&format!(" \"{}\"", arg.replace('\"', "\\\"")));
+        }
+        let script = format!(
+            "do shell script \"{}\" with administrator privileges",
+            script_cmd.replace('\"', "\\\"")
+        );
+        std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
             .status()
     } else {
         std::process::Command::new("sudo")

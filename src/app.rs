@@ -124,6 +124,7 @@ pub struct AppState {
     pub write_rx: Option<Receiver<WriteEvent>>,
     pub write_total_bytes: u64,
     pub write_started_at: Option<Instant>,
+    pub write_elapsed_final: Option<f64>,
 
     pub lang: Lang,
 
@@ -138,6 +139,7 @@ pub struct AppState {
     pub benchmark_config: BenchmarkConfig,
     pub benchmark_rx: Option<Receiver<BenchmarkEvent>>,
     pub benchmark_cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub benchmark_drive_flags: std::collections::HashMap<u32, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub benchmark_active: bool,
 }
 
@@ -184,8 +186,9 @@ impl Default for AppState {
             write_rx: None,
             write_total_bytes: 0,
             write_started_at: None,
+            write_elapsed_final: None,
 
-            lang: Lang::default(),
+            lang: Lang::from_system(),
 
             file_picker_mode: FilePickerMode::AddImage,
             file_picker_dir: initial_dir,
@@ -198,6 +201,7 @@ impl Default for AppState {
             benchmark_config: BenchmarkConfig::default(),
             benchmark_rx: None,
             benchmark_cancel_flag: None,
+            benchmark_drive_flags: std::collections::HashMap::new(),
             benchmark_active: false,
         }
     }
@@ -500,6 +504,7 @@ impl AppState {
         self.status = AppStatus::Idle;
         self.write_total_bytes = 0;
         self.write_started_at = None;
+        self.write_elapsed_final = None;
         self.write_rx = None;
         self.prepare_rx = None;
         self.active_write_disks.clear();
@@ -533,6 +538,13 @@ impl AppState {
     // --- Метрики ---
 
     pub fn elapsed_secs(&self) -> Option<f64> {
+        // Freeze the elapsed time once the batch is finished (otherwise the
+        // completion banner keeps ticking forever).
+        if self.status == AppStatus::Finished {
+            return self
+                .write_elapsed_final
+                .or_else(|| self.write_started_at.map(|t| t.elapsed().as_secs_f64()));
+        }
         self.write_started_at.map(|t| t.elapsed().as_secs_f64())
     }
 
@@ -762,6 +774,7 @@ impl AppState {
                     self.active_write_disks = opened_numbers.clone();
                     self.mark_slots_writing(&opened_numbers);
                     self.write_started_at = Some(Instant::now());
+                    self.write_elapsed_final = None;
                     self.push_log(format!("=== Writing to {} devices ===", files_count));
                     self.write_rx = Some(write_rx);
                     keep = false;
@@ -1028,6 +1041,7 @@ impl AppState {
         } else {
             self.benchmark_active = false;
             self.benchmark_cancel_flag = None;
+            self.benchmark_drive_flags.clear();
         }
     }
 
@@ -1073,12 +1087,13 @@ impl AppState {
             entry.is_active = true;
         }
 
-        let (rx, cancel_flag) = crate::benchmark::start_benchmark_sessions(
+        let (rx, cancel_flag, drive_flags) = crate::benchmark::start_benchmark_sessions(
             drives,
             self.benchmark_config.clone(),
         );
         self.benchmark_rx = Some(rx);
         self.benchmark_cancel_flag = Some(cancel_flag);
+        self.benchmark_drive_flags = drive_flags;
         self.push_log(format!(
             "=== Starting benchmark for {} flash drive(s) ===",
             self.devices.len()
@@ -1115,12 +1130,13 @@ impl AppState {
         entry.result = None;
         entry.is_active = true;
 
-        let (rx, cancel_flag) = crate::benchmark::start_benchmark_sessions(
+        let (rx, cancel_flag, drive_flags) = crate::benchmark::start_benchmark_sessions(
             vec![(disk_number, size)],
             self.benchmark_config.clone(),
         );
         self.benchmark_rx = Some(rx);
         self.benchmark_cancel_flag = Some(cancel_flag);
+        self.benchmark_drive_flags = drive_flags;
         self.push_log(format!("[#{}] Starting dedicated benchmark…", disk_number));
     }
 
@@ -1128,9 +1144,13 @@ impl AppState {
         if let Some(flag) = &self.benchmark_cancel_flag {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        for flag in self.benchmark_drive_flags.values() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.benchmark_active = false;
         self.benchmark_rx = None;
         self.benchmark_cancel_flag = None;
+        self.benchmark_drive_flags.clear();
         for drive in self.benchmark_drives.values_mut() {
             if drive.is_active {
                 drive.is_active = false;
@@ -1139,6 +1159,23 @@ impl AppState {
         }
         self.return_devices_online();
         self.push_log("Benchmark cancelled by user");
+    }
+
+    /// Cancel the benchmark on a single drive without affecting the others
+    /// (important in Sequential mode, where a shared flag used to abort everything).
+    pub fn stop_benchmark_single(&mut self, disk_number: u32) {
+        if let Some(flag) = self.benchmark_drive_flags.get(&disk_number) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(drive) = self.benchmark_drives.get_mut(&disk_number) {
+            drive.is_active = false;
+            drive.phase = BenchmarkPhase::Cancelled;
+        }
+        let _ = crate::engine::set_disk_offline(disk_number, false);
+        self.push_log(format!("[#{}] Benchmark cancelled by user", disk_number));
+        if !self.benchmark_drives.values().any(|d| d.is_active) {
+            self.benchmark_active = false;
+        }
     }
 
     pub fn handle_write_error_for_device(&mut self, disk_number: u32, message: String) {
@@ -1242,6 +1279,7 @@ impl AppState {
         self.status = AppStatus::Running;
         self.write_total_bytes = self.image_size;
         self.write_started_at = Some(Instant::now());
+        self.write_elapsed_final = None;
         self.push_log(format!("[#{}] Starting dedicated flashing for single drive…", disk_number));
 
         self.start_single_drive_retry(disk_number);
@@ -1290,6 +1328,7 @@ impl AppState {
             .all(|s| matches!(s.status, SlotStatus::Done | SlotStatus::Failed));
         if all_done {
             self.return_devices_online();
+            self.write_elapsed_final = self.write_started_at.map(|t| t.elapsed().as_secs_f64());
             self.status = AppStatus::Finished;
             self.push_log("=== Flashing batch finished ===");
         }
