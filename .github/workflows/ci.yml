@@ -128,7 +128,7 @@ jobs:
       - name: Collect assets and checksums
         run: |
           mkdir -p release
-          find artifacts -maxdepth 2 -type f \
+          find artifacts -type f \
             \( -name 'muf-linux-x86_64.tar.gz' -o -name 'muf-windows-x86_64.zip' -o -name 'muf-macos-universal.zip' \) \
             -exec cp {} release/ \;
           cd release
