@@ -23,7 +23,7 @@ jobs:
             artifact: muf-linux-x86_64
           - os: windows-latest
             artifact: muf-windows-x86_64
-          - os: macos-13
+          - os: macos-15-intel
             artifact: muf-macos-universal
 
     steps:
@@ -79,7 +79,7 @@ jobs:
       - name: Test and build macOS Universal 2 bundle
         if: runner.os == 'macOS'
         run: |
-          # macos-13 is Intel; test natively there and cross-compile both slices.
+          # macos-15-intel is Intel; test natively there and cross-compile both slices.
           cargo test --target x86_64-apple-darwin
           cargo build --release --target x86_64-apple-darwin
           cargo build --release --target aarch64-apple-darwin
