@@ -1,37 +1,52 @@
-name: CI & Build
+name: CI & Release
 
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   build:
-    name: Build (${{ matrix.os }})
+    name: Build (${{ matrix.artifact }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            artifact: muf-linux-x86_64
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: macos-13
-            target: x86_64-apple-darwin
+            artifact: muf-windows-x86_64
           - os: macos-14
-            target: aarch64-apple-darwin
+            artifact: muf-macos-universal
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain (Linux)
+        if: runner.os == 'Linux'
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Install Rust toolchain (Windows)
+        if: runner.os == 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: "Install Rust toolchain (macOS: Intel + Apple Silicon)"
+        if: runner.os == 'macOS'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -39,32 +54,92 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwayland-dev libx11-dev libxkbcommon-dev
 
-      - name: Run tests
-        run: cargo test --target ${{ matrix.target }}
+      - name: Test and build Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --target x86_64-unknown-linux-gnu
+          cargo build --release --target x86_64-unknown-linux-gnu
+          mkdir -p staging
+          cp target/x86_64-unknown-linux-gnu/release/muf-gui staging/muf-gui
+          cp target/x86_64-unknown-linux-gnu/release/muf-tui staging/muf-tui
+          chmod +x staging/muf-gui staging/muf-tui
+          tar -czf muf-linux-x86_64.tar.gz -C staging muf-gui muf-tui
 
-      - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.target }}
+      - name: Test and build Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo test --target x86_64-pc-windows-msvc
+          cargo build --release --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path staging | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/muf-gui.exe staging/muf-gui.exe
+          Copy-Item target/x86_64-pc-windows-msvc/release/muf-tui.exe staging/muf-tui.exe
+          Compress-Archive -Path staging/* -DestinationPath muf-windows-x86_64.zip -Force
 
-      - name: Package macOS .app bundle
+      - name: Test and build macOS Universal 2 bundle
         if: runner.os == 'macOS'
         run: |
-          APP_DIR="dist/macos/Mass USB Flasher.app"
-          mkdir -p "$APP_DIR/Contents/MacOS"
-          mkdir -p "$APP_DIR/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/muf-gui" "$APP_DIR/Contents/MacOS/muf-gui"
-          cp icon.icns "$APP_DIR/Contents/Resources/icon.icns"
+          # Run tests on the native runner architecture.
+          cargo test --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin
+          APP_DIR="dist/muf-macos-universal/Mass USB Flasher.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          lipo -create \
+            target/x86_64-apple-darwin/release/muf-gui \
+            target/aarch64-apple-darwin/release/muf-gui \
+            -output "$APP_DIR/Contents/MacOS/muf-gui"
+          lipo -create \
+            target/x86_64-apple-darwin/release/muf-tui \
+            target/aarch64-apple-darwin/release/muf-tui \
+            -output dist/muf-macos-universal/muf-tui
           cp Info.plist "$APP_DIR/Contents/Info.plist"
-          chmod +x "$APP_DIR/Contents/MacOS/muf-gui"
-          mkdir -p "dist/macos"
-          cp "target/${{ matrix.target }}/release/muf-tui" "dist/macos/muf-tui"
-          cp "target/${{ matrix.target }}/release/muf-gui" "dist/macos/muf-gui"
+          cp icon.icns "$APP_DIR/Contents/Resources/icon.icns"
+          chmod +x "$APP_DIR/Contents/MacOS/muf-gui" dist/muf-macos-universal/muf-tui
+          codesign --force --deep --sign - "$APP_DIR"
+          cd dist/muf-macos-universal
+          zip -r ../muf-macos-universal.zip "Mass USB Flasher.app" muf-tui
 
-      - name: Upload artifacts
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: muf-${{ matrix.target }}
+          name: ${{ matrix.artifact }}
           path: |
-            target/${{ matrix.target }}/release/muf-gui*
-            target/${{ matrix.target }}/release/muf-tui*
-            dist/macos/Mass USB Flasher.app
-          if-no-files-found: warn
+            muf-linux-x86_64.tar.gz
+            muf-windows-x86_64.zip
+            dist/muf-macos-universal.zip
+            staging/muf-gui
+            staging/muf-tui
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect assets and checksums
+        run: |
+          mkdir -p release
+          find artifacts -maxdepth 2 -type f \
+            \( -name 'muf-linux-x86_64.tar.gz' -o -name 'muf-windows-x86_64.zip' -o -name 'muf-macos-universal.zip' \) \
+            -exec cp {} release/ \;
+          cd release
+          sha256sum muf-* > SHA256SUMS.txt
+          ls -lh
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" release/* \
+            --repo "${{ github.repository }}" \
+            --title "Mass USB Flasher ${{ github.ref_name }}" \
+            --generate-notes

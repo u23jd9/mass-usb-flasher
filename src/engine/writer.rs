@@ -279,9 +279,11 @@ fn single_drive_worker(
     }
 
     let _ = crate::engine::flush_file(&file);
+    #[cfg(not(windows))]
     crate::engine::update_disk_properties(&file);
     drop(file);
-    let _ = crate::engine::set_disk_offline(disk_number, false);
+    // Device is returned online (or kept offline) by AppState once the batch
+    // finishes, honoring the global "keep drives offline" policy.
 
     let _ = tx.send(SingleWriteEvent::Completed { disk_number });
     let _ = tx.send(SingleWriteEvent::Log(format!(

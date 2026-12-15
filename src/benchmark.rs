@@ -414,17 +414,20 @@ pub fn wipe_partition_table(disk_number: u32, disk_size_bytes: u64) -> io::Resul
         }
     }
 
-    // 6. Сбрасываем кэш и уведомляем ОС об очистке разделов
+    // 6. Сбрасываем кэш. На Windows НЕ просим систему перечитать разделы:
+    // диск остаётся Offline, чтобы Windows не инициировал автомонтирование
+    // или перезапись GPT. На Linux/macOS сообщаем ядру об очистке разделов.
     let _ = crate::engine::flush_file(&file);
-    crate::engine::update_disk_properties(&file);
-    drop(file);
-
     #[cfg(not(windows))]
     {
+        crate::engine::update_disk_properties(&file);
+        drop(file);
         crate::engine::sync_all();
         // Даём udev/ядру успокоиться и завершить перечитку разделов, не блокируя устройство
         thread::sleep(Duration::from_millis(600));
     }
+    #[cfg(windows)]
+    drop(file);
 
     Ok(())
 }
@@ -447,6 +450,7 @@ fn generate_test_block(block_idx: u64, buf: &mut [u8]) {
 pub fn start_benchmark_sessions(
     drives: Vec<(u32, u64)>,
     config: BenchmarkConfig,
+    keep_drives_offline: bool,
 ) -> (
     Receiver<BenchmarkEvent>,
     Arc<AtomicBool>,
@@ -474,6 +478,7 @@ pub fn start_benchmark_sessions(
                         disk_number,
                         disk_size_bytes,
                         cfg_clone,
+                        keep_drives_offline,
                         cancel_clone,
                         tx_clone,
                     );
@@ -500,6 +505,7 @@ pub fn start_benchmark_sessions(
                         disk_number,
                         disk_size_bytes,
                         cfg_clone.clone(),
+                        keep_drives_offline,
                         cancel_clone,
                         tx_clone.clone(),
                     );
@@ -513,10 +519,23 @@ pub fn start_benchmark_sessions(
     (rx, cancel_flag, drive_flags)
 }
 
+/// Releases a benchmarked drive according to the global offline policy.
+/// When protection is enabled the drive is left offline and unmounted so
+/// Windows does not touch freshly written/erased GPT structures.
+fn release_drive(disk_number: u32, keep_offline: bool) {
+    if keep_offline {
+        let _ = crate::engine::unmount_all_volumes_on_disk(disk_number);
+        let _ = crate::engine::set_disk_offline(disk_number, true);
+    } else {
+        let _ = crate::engine::set_disk_offline(disk_number, false);
+    }
+}
+
 fn run_single_benchmark_worker(
     disk_number: u32,
     disk_size_bytes: u64,
     config: BenchmarkConfig,
+    keep_drives_offline: bool,
     cancel_flag: Arc<AtomicBool>,
     tx: Sender<BenchmarkEvent>,
 ) {
@@ -581,7 +600,7 @@ fn run_single_benchmark_worker(
                     disk_number,
                     phase: BenchmarkPhase::Failed(err_msg),
                 });
-                let _ = crate::engine::set_disk_offline(disk_number, false);
+                release_drive(disk_number, keep_drives_offline);
                 return;
             }
         }
@@ -592,7 +611,7 @@ fn run_single_benchmark_worker(
             disk_number,
             phase: BenchmarkPhase::Cancelled,
         });
-        let _ = crate::engine::set_disk_offline(disk_number, false);
+        release_drive(disk_number, keep_drives_offline);
         return;
     }
 
@@ -621,7 +640,7 @@ fn run_single_benchmark_worker(
                 disk_number,
                 phase: BenchmarkPhase::Failed(err_msg),
             });
-            let _ = crate::engine::set_disk_offline(disk_number, false);
+            release_drive(disk_number, keep_drives_offline);
             return;
         }
     };
@@ -639,7 +658,7 @@ fn run_single_benchmark_worker(
                 disk_number,
                 phase: BenchmarkPhase::Cancelled,
             });
-            let _ = crate::engine::set_disk_offline(disk_number, false);
+            release_drive(disk_number, keep_drives_offline);
             return;
         }
 
@@ -655,7 +674,7 @@ fn run_single_benchmark_worker(
 
             for retry in 1..=max_retries {
                 if cancel_flag.load(Ordering::Relaxed) {
-                    let _ = crate::engine::set_disk_offline(disk_number, false);
+                    release_drive(disk_number, keep_drives_offline);
                     return;
                 }
                 controller_disconnects += 1;
@@ -707,7 +726,7 @@ fn run_single_benchmark_worker(
                     disk_number,
                     phase: BenchmarkPhase::Failed(err_msg),
                 });
-                let _ = crate::engine::set_disk_offline(disk_number, false);
+                release_drive(disk_number, keep_drives_offline);
                 return;
             }
         }
@@ -773,7 +792,7 @@ fn run_single_benchmark_worker(
             disk_number,
             phase: BenchmarkPhase::Cancelled,
         });
-        let _ = crate::engine::set_disk_offline(disk_number, false);
+        release_drive(disk_number, keep_drives_offline);
         return;
     }
 
@@ -799,7 +818,7 @@ fn run_single_benchmark_worker(
                 disk_number,
                 phase: BenchmarkPhase::Failed(err_msg),
             });
-            let _ = crate::engine::set_disk_offline(disk_number, false);
+            release_drive(disk_number, keep_drives_offline);
             return;
         }
     };
@@ -819,7 +838,7 @@ fn run_single_benchmark_worker(
                 disk_number,
                 phase: BenchmarkPhase::Cancelled,
             });
-            let _ = crate::engine::set_disk_offline(disk_number, false);
+            release_drive(disk_number, keep_drives_offline);
             return;
         }
 
@@ -831,7 +850,7 @@ fn run_single_benchmark_worker(
 
             for retry in 1..=max_retries {
                 if cancel_flag.load(Ordering::Relaxed) {
-                    let _ = crate::engine::set_disk_offline(disk_number, false);
+                    release_drive(disk_number, keep_drives_offline);
                     return;
                 }
                 controller_disconnects += 1;
@@ -875,7 +894,7 @@ fn run_single_benchmark_worker(
                     disk_number,
                     phase: BenchmarkPhase::Failed(err_msg),
                 });
-                let _ = crate::engine::set_disk_offline(disk_number, false);
+                release_drive(disk_number, keep_drives_offline);
                 return;
             }
         }
@@ -919,7 +938,7 @@ fn run_single_benchmark_worker(
     drop(read_file);
 
     // Возвращаем диск в Online на Windows
-    let _ = crate::engine::set_disk_offline(disk_number, false);
+    release_drive(disk_number, keep_drives_offline);
 
     let read_duration = read_start.elapsed();
     result.read_metrics =

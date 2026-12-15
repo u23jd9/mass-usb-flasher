@@ -11,8 +11,8 @@ use mass_usb_flasher::app::{AppState, AppStatus, SlotStatus};
 use mass_usb_flasher::benchmark::{BenchmarkConcurrency, BenchmarkMode, BenchmarkPhase, BenchmarkTestSize};
 use mass_usb_flasher::catalog::Catalog;
 use mass_usb_flasher::common::{
-    compute_window_title, ensure_automount_enabled, ensure_elevated, format_elapsed,
-    parse_args, parse_target_count_arg,
+    compute_window_title, ensure_elevated, format_elapsed, parse_args, parse_target_count_arg,
+    AutomountGuard,
 };
 use mass_usb_flasher::device::watcher::{DeviceFilter, WatcherConfig, WatcherHandle};
 use mass_usb_flasher::i18n::{VERSION, WATERMARK, WATERMARK_URL};
@@ -151,12 +151,25 @@ fn load_app_icon() -> Option<egui::IconData> {
     }
 }
 
+fn apply_automount_policy(state: &mut AppState, keep_offline: bool) -> Option<AutomountGuard> {
+    match AutomountGuard::apply(keep_offline) {
+        Ok(guard) => {
+            if cfg!(windows) {
+                state.push_log(guard.summary(keep_offline));
+            }
+            Some(guard)
+        }
+        Err(e) => {
+            state.push_log(format!("[!] Windows automount setup failed: {}", e));
+            None
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     if !ensure_elevated(true) {
         std::process::exit(1);
     }
-
-    let _ = ensure_automount_enabled();
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Mass USB Flasher")
@@ -227,6 +240,7 @@ struct MufGuiApp {
     last_taskbar_update: Instant,
     last_taskbar_pct: i32,
     pending_pick: Option<PendingPick>,
+    automount: Option<AutomountGuard>,
 }
 
 impl MufGuiApp {
@@ -261,6 +275,9 @@ impl MufGuiApp {
             state.load_image_from_cli(path);
         }
 
+        let keep_offline = state.keep_drives_offline;
+        let automount = apply_automount_policy(&mut state, keep_offline);
+
         Self {
             state,
             watcher,
@@ -279,7 +296,14 @@ impl MufGuiApp {
             last_taskbar_update: Instant::now(),
             last_taskbar_pct: -1,
             pending_pick: None,
+            automount,
         }
+    }
+
+    fn apply_keep_offline_toggle(&mut self) {
+        let keep = self.state.keep_drives_offline;
+        self.automount = None;
+        self.automount = apply_automount_policy(&mut self.state, keep);
     }
 
     /// Open a native file/folder dialog without blocking the UI. The result is
@@ -664,6 +688,18 @@ impl MufGuiApp {
                 {
                     self.show_images_sidebar = !self.show_images_sidebar;
                 }
+
+                ui.separator();
+                let offline_changed = ui
+                    .checkbox(
+                        &mut self.state.keep_drives_offline,
+                        RichText::new(t.gui_keep_offline).strong().size(12.0),
+                    )
+                    .on_hover_text(t.gui_keep_offline_hover)
+                    .changed();
+                if offline_changed {
+                    self.apply_keep_offline_toggle();
+                }
             } else {
                 let (status_text, bg_color, fg_color) = if self.state.benchmark_active {
                     (t.bench_badge_running, Color32::from_rgb(180, 110, 0), Color32::WHITE)
@@ -679,6 +715,18 @@ impl MufGuiApp {
                     .show(ui, |ui| {
                         ui.label(RichText::new(status_text).strong().size(12.0).color(fg_color));
                     });
+
+                ui.separator();
+                let offline_changed = ui
+                    .checkbox(
+                        &mut self.state.keep_drives_offline,
+                        RichText::new(t.gui_keep_offline).strong().size(12.0),
+                    )
+                    .on_hover_text(t.gui_keep_offline_hover)
+                    .changed();
+                if offline_changed {
+                    self.apply_keep_offline_toggle();
+                }
             }
         });
     }
@@ -1595,7 +1643,7 @@ impl MufGuiApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(RichText::new(t.fk_quit).color(Color32::from_rgb(255, 100, 100))).clicked() {
-                    std::process::exit(0);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
                 ui.hyperlink_to(
@@ -1732,6 +1780,16 @@ impl MufGuiApp {
                 self.taskbar.clear();
             }
 
+            if self.state.keep_drives_offline && !self.state.devices.is_empty() {
+                if ui
+                    .button(t.gui_btn_bring_online)
+                    .on_hover_text(t.gui_bring_online_hover)
+                    .clicked()
+                {
+                    self.state.bring_devices_online();
+                }
+            }
+
             ui.add_space(10.0);
 
             if ui.button(if self.show_log_panel { t.gui_log_hide } else { t.gui_log_btn }).clicked() {
@@ -1744,7 +1802,7 @@ impl MufGuiApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(RichText::new(t.fk_quit).color(Color32::from_rgb(255, 100, 100))).clicked() {
-                    std::process::exit(0);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
                 // Вотермарка со ссылкой
@@ -1900,6 +1958,7 @@ impl MufGuiApp {
                 ui.add(egui::Label::new(t.help_feat2).wrap());
                 ui.add(egui::Label::new(t.help_feat3).wrap());
                 ui.add(egui::Label::new(t.help_feat4).wrap());
+                ui.add(egui::Label::new(t.help_feat5).wrap());
                 ui.separator();
 
                 ui.vertical_centered(|ui| {

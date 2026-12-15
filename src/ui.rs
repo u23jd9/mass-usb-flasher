@@ -92,6 +92,13 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
         Span::raw(format!(" {:.0} GB", state.min_size_bytes as f64 / 1e9)),
         label(t.lbl_max),
         Span::raw(format!(" {:.0} GB", state.max_size_bytes as f64 / 1e9)),
+        Span::raw(" "),
+        label(t.lbl_offline),
+        Span::raw(" "),
+        Span::styled(
+            if state.keep_drives_offline { t.offline_on } else { t.offline_off },
+            bold(if state.keep_drives_offline { green() } else { yellow() }),
+        ),
     ]);
 
     let line2 = render_image_line(state, area);
@@ -341,6 +348,8 @@ fn render_footer(f: &mut Frame, state: &AppState, area: Rect) {
     keys.push(Span::raw(format!(" {}  ", t.fk_help)));
     keys.push(Span::styled("[+/-]", yellow()));
     keys.push(Span::raw(format!(" {}  ", t.fk_target)));
+    keys.push(Span::styled("[K]", yellow()));
+    keys.push(Span::raw(format!(" {}  ", t.fk_offline)));
     keys.push(Span::styled("[L]", yellow()));
     keys.push(Span::raw(format!(" {}  ", t.fk_lang)));
     keys.push(Span::styled("[Q]", yellow()));
@@ -577,6 +586,8 @@ fn build_help_en(_t: &T, catalog_path: &str) -> Vec<Line<'static>> {
         Line::from("  R        Reset to Ready/Idle for next batch (after write)"),
         Line::from("  + / -    Change target device count"),
         Line::from("  H        This help"),
+        Line::from("  K        Toggle keep drives offline (Windows: no automount/GPT edits)"),
+        Line::from("  U        Explicitly bring drives back online"),
         Line::from("  L        Toggle language (EN / RU)"),
         Line::from("  Q        Quit"),
         Line::from("  Ctrl+C   Quit (always)"),
@@ -616,6 +627,8 @@ fn build_help_ru(_t: &T, catalog_path: &str) -> Vec<Line<'static>> {
         Line::from("  R        Сброс в Готово/Ожидание для новой партии (после записи)"),
         Line::from("  + / -    Изменить количество целевых устройств"),
         Line::from("  H        Эта справка"),
+        Line::from("  K        Переключить режим «оставлять флешки отмонтированными»"),
+        Line::from("  U        Явно вернуть флешки в онлайн"),
         Line::from("  L        Переключить язык (EN / RU)"),
         Line::from("  Q        Выход"),
         Line::from("  Ctrl+C   Выход (всегда)"),

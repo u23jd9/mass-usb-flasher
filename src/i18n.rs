@@ -114,6 +114,9 @@ i18n! {
     lbl_elapsed = "Elapsed:" / "Время:",
     lbl_speed = "Speed:" / "Скорость:",
     lbl_written = "Written:" / "Записано:",
+    lbl_offline = "Offline:" / "Офлайн:",
+    offline_on = "ON" / "ВКЛ",
+    offline_off = "OFF" / "ВЫКЛ",
     speed_total = "MB/s total" / "МБ/с суммарно",
     speed_per_device = "MB/s per device" / "МБ/с на устройство",
 
@@ -132,6 +135,7 @@ i18n! {
     fk_lang = "Lang" / "Язык",
     fk_quit = "Quit" / "Выход",
     fk_reset = "Ready" / "Сброс",
+    fk_offline = "Offline" / "Офлайн",
     status_finished_hint = "Batch finished! Press [R/Enter] to switch back to Ready/Idle" / "Партия завершена! Нажмите [R/Enter] для сброса в Готово/Ожидание",
 
     // Заголовки таблицы
@@ -180,6 +184,7 @@ i18n! {
     help_feat2 = "• Windows raw disk offline bypass (IOCTL_DISK_SET_DISK_ATTRIBUTES)" / "• Обход блокировок диска в Windows (IOCTL_DISK_SET_DISK_ATTRIBUTES)",
     help_feat3 = "• Taskbar and window progress integration" / "• Индикация прогресса в панели задач и заголовке окна",
     help_feat4 = "• Multi-language interface (EN / RU)" / "• Многоязычный интерфейс (EN / RU)",
+    help_feat5 = "• Keep drives offline after flash by default (Windows: no automount, no GPT edits)" / "• Флешки остаются отмонтированными после записи по умолчанию (Windows: без автомонтирования и правки GPT)",
 
     // Модалки
     prompt_work_name = "Work name" / "Рабочее имя",
@@ -229,6 +234,10 @@ i18n! {
     gui_btn_stop_beacon = "⏹ Stop Beacon" / "⏹ Стоп маяк",
     gui_autotarget_btn = "Auto" / "Авто",
     gui_overall_progress = "Overall Progress" / "Общий прогресс",
+    gui_keep_offline = "Keep drives offline after flash (Windows: no automount / GPT edits)" / "Оставлять флешки отмонтированными после записи (Windows: без автомонтирования и правки GPT)",
+    gui_keep_offline_hover = "Keeps flashed drives in Offline state and disables Windows automount so Windows cannot mount Linux image partitions or edit GPT. Enabled by default." / "Оставляет записанные флешки в состоянии Offline и отключает автомонтирование Windows, чтобы система не монтировала разделы Linux-образа и не правила GPT. Включено по умолчанию.",
+    gui_btn_bring_online = "🔌 Bring drives online" / "🔌 Подключить флешки",
+    gui_bring_online_hover = "Explicitly return drives online and allow Windows to mount them" / "Явно вернуть флешки в онлайн и разрешить Windows их монтировать",
     gui_log_btn = "📜 Log" / "📜 Журнал",
     gui_log_hide = "📜 Hide Log" / "📜 Скрыть журнал",
     gui_help_btn = "❓ Help" / "❓ Справка",

@@ -277,21 +277,104 @@ pub fn ensure_elevated(_is_gui: bool) -> bool {
     is_admin()
 }
 
-pub fn ensure_automount_enabled() -> Result<(), String> {
+/// Applies the Windows authoring policy while MUF is running.
+///
+/// When `keep_drives_offline` is enabled we disable automatic mounting of new
+/// basic volumes (`mountvol /n`). Together with leaving flashed disks in the
+/// Offline state this prevents Windows Mount Manager from mounting Linux image
+/// partitions, assigning drive letters, or touching the GPT layout.
+///
+/// The previous Windows setting is restored automatically when the guard is
+/// dropped (normal application exit). On non-Windows platforms this is a no-op.
+pub struct AutomountGuard {
     #[cfg(windows)]
-    {
-        let output = Command::new("cmd")
-            .args(["/C", "mountvol", "/e"])
-            .output()
-            .map_err(|e| format!("failed to run mountvol: {}", e))?;
+    previous_disabled: bool,
+    #[cfg(windows)]
+    changed: bool,
+}
 
-        if !output.status.success() {
-            return Err(format!(
-                "code {:?}, stderr: {}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+impl AutomountGuard {
+    pub fn apply(keep_drives_offline: bool) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            let previous_disabled = windows_automount_disabled();
+            let changed = previous_disabled != keep_drives_offline;
+            if changed {
+                set_windows_automount_disabled(keep_drives_offline)?;
+            }
+            Ok(Self {
+                previous_disabled,
+                changed,
+            })
         }
+        #[cfg(not(windows))]
+        {
+            let _ = keep_drives_offline;
+            Ok(Self {})
+        }
+    }
+
+    pub fn summary(&self, keep_drives_offline: bool) -> String {
+        if cfg!(windows) {
+            if keep_drives_offline {
+                "Windows automount disabled (drives stay offline, GPT untouched)".to_string()
+            } else {
+                "Windows automount enabled (drives returned online after batch)".to_string()
+            }
+        } else {
+            "Drive offline policy applies to Windows only".to_string()
+        }
+    }
+}
+
+impl Drop for AutomountGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            if self.changed {
+                let _ = set_windows_automount_disabled(self.previous_disabled);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_automount_disabled() -> bool {
+    let output = Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Services\mountmgr",
+            "/v",
+            "NoAutoMount",
+        ])
+        .output();
+    match output {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            text.lines().any(|line| {
+                line.contains("NoAutoMount")
+                    && (line.to_ascii_lowercase().contains("0x1")
+                        || line.trim_end().ends_with(" 1"))
+            })
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn set_windows_automount_disabled(disabled: bool) -> Result<(), String> {
+    let flag = if disabled { "/n" } else { "/e" };
+    let output = Command::new("mountvol")
+        .arg(flag)
+        .output()
+        .map_err(|e| format!("failed to run mountvol {}: {}", flag, e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "mountvol {} failed: code {:?}, stderr: {}",
+            flag,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
     Ok(())
 }

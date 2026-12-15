@@ -3,7 +3,7 @@
 > **Target:** Porting & Building **Mass USB Flasher (MUF)** for **macOS**
 > **Architectures:** **x86_64-apple-darwin** (Intel Mac) first, followed by **aarch64-apple-darwin** (Apple Silicon M-series) & Universal 2 binary.
 > **Date:** November 2026
-> **Current Version:** `0.1.2`
+> **Current Version:** `0.1.3` (macOS port merged into main; universal release asset)
 
 ---
 

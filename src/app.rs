@@ -112,6 +112,9 @@ pub struct AppState {
     pub autotarget: bool,
     pub min_size_bytes: u64,
     pub max_size_bytes: u64,
+    /// Windows safety policy: after writing/benchmarking leave drives offline
+    /// and avoid Windows automount touching their partitions/GPT. Enabled by default.
+    pub keep_drives_offline: bool,
 
     pub devices: BTreeMap<u32, DeviceSlot>,
     pub status: AppStatus,
@@ -174,6 +177,7 @@ impl Default for AppState {
             autotarget: true,
             min_size_bytes: 4 * 1024 * 1024 * 1024,
             max_size_bytes: 128 * 1024 * 1024 * 1024,
+            keep_drives_offline: true,
 
             devices: BTreeMap::new(),
             status: AppStatus::Idle,
@@ -1090,6 +1094,7 @@ impl AppState {
         let (rx, cancel_flag, drive_flags) = crate::benchmark::start_benchmark_sessions(
             drives,
             self.benchmark_config.clone(),
+            self.keep_drives_offline,
         );
         self.benchmark_rx = Some(rx);
         self.benchmark_cancel_flag = Some(cancel_flag);
@@ -1133,6 +1138,7 @@ impl AppState {
         let (rx, cancel_flag, drive_flags) = crate::benchmark::start_benchmark_sessions(
             vec![(disk_number, size)],
             self.benchmark_config.clone(),
+            self.keep_drives_offline,
         );
         self.benchmark_rx = Some(rx);
         self.benchmark_cancel_flag = Some(cancel_flag);
@@ -1171,7 +1177,7 @@ impl AppState {
             drive.is_active = false;
             drive.phase = BenchmarkPhase::Cancelled;
         }
-        let _ = crate::engine::set_disk_offline(disk_number, false);
+        self.release_drive_after_operation(disk_number);
         self.push_log(format!("[#{}] Benchmark cancelled by user", disk_number));
         if !self.benchmark_drives.values().any(|d| d.is_active) {
             self.benchmark_active = false;
@@ -1300,6 +1306,34 @@ impl AppState {
         self.start_single_drive_retry(disk_number);
     }
 
+    /// Applies the post-operation device policy. With `keep_drives_offline`
+    /// (default) Windows drives remain in Offline state, partitions stay
+    /// unmounted and Windows cannot modify GPT / mount Linux image volumes.
+    pub fn release_drive_after_operation(&mut self, disk_number: u32) {
+        if self.keep_drives_offline {
+            let _ = crate::engine::unmount_all_volumes_on_disk(disk_number);
+            match crate::engine::set_disk_offline(disk_number, true) {
+                Ok(()) => self.push_log(format!(
+                    "[#{}] kept offline & unmounted (Windows GPT protection)",
+                    disk_number
+                )),
+                Err(e) => self.push_log(format!(
+                    "[#{}] failed to keep offline: {}",
+                    disk_number, e
+                )),
+            }
+        } else {
+            match crate::engine::set_disk_offline(disk_number, false) {
+                Ok(()) => self.push_log(format!("[#{}] back online", disk_number)),
+                Err(e) => self.push_log(format!(
+                    "[#{}] failed to bring online: {}",
+                    disk_number, e
+                )),
+            }
+        }
+    }
+
+    /// Called at the end of a batch. Respects the "keep drives offline" policy.
     pub fn return_devices_online(&mut self) {
         let numbers: Vec<u32> = self.devices.keys().copied().collect();
         for n in numbers {
@@ -1308,6 +1342,15 @@ impl AppState {
                     continue;
                 }
             }
+            self.release_drive_after_operation(n);
+        }
+    }
+
+    /// Explicit operator action to bring drives back online (used by the
+    /// GUI/TUI "Bring online" action when offline protection is enabled).
+    pub fn bring_devices_online(&mut self) {
+        let numbers: Vec<u32> = self.devices.keys().copied().collect();
+        for n in numbers {
             match crate::engine::set_disk_offline(n, false) {
                 Ok(()) => self.push_log(format!("[#{}] back online", n)),
                 Err(e) => self.push_log(format!("[#{}] failed to bring online: {}", n, e)),
